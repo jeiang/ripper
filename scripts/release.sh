@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # `just release VERSION`: bump Cargo.toml/Cargo.lock, move CHANGELOG.md's
 # Unreleased section into a dated release, commit `chore(release): vVERSION`,
-# and tag it locally (AGENTS.md's release rules). Never pushes: pushing main
-# and the tag afterwards is a separate, explicit step.
+# and tag it locally (AGENTS.md's release rules). Never pushes: merging the pull
+# request and pushing the tag afterwards are separate, explicit steps.
 #
 # Only POSIX text tools (awk, grep, git, date, mktemp) -- no cargo -- so this
 # runs the same on macOS and Linux without needing the Rust toolchain.
@@ -122,4 +122,4 @@ git commit -m "$msg"
 git tag -a "v$VERSION" -m "v$VERSION"
 
 echo "release: committed and tagged v$VERSION locally."
-echo "Next: push main, wait for CI to go green, then: git push origin v$VERSION"
+echo "Next: merge the pull request with a merge commit, wait for CI on main to go green, then: git push origin v$VERSION"

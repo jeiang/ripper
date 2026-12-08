@@ -18,16 +18,16 @@ btrfs subvolumes and bind mounts (NixOS impermanence). Design: docs/design.md.
   hand-written completions (completions/rip.fish, completions/rip.bash, completions/_rip) and
   tests/completions.rs in the same commit.
 - Never run doas or sudo on artemis.
-- Conventional Commits. Commit each working checkpoint; push main after `just check` and
-  `just test` pass on Linux.
+- Conventional Commits, one per working checkpoint. A change reaches main through a pull
+  request, merged once `just check` and `just test` pass on Linux.
 
 ## Release
 - Every user-facing change (behavior, command line, completions, package, config) adds one
   line under `## [Unreleased]` in CHANGELOG.md, in the same commit.
-- From 1.0.0, every push to main that changes what users get is a release: patch for fixes,
-  minor for features, major for breaking changes. Make it with `just release VERSION` (an agent
-  sets `RELEASE_TRAILER` to its Co-Authored-By line), push
-  main, wait for CI to go green, then `git push origin vX.Y.Z` (the tag triggers
-  .github/workflows/release.yml).
-- A push that touches only docs, tests or CI keeps its line(s) under `## [Unreleased]` and
-  makes no release.
+- Every pull request that changes what users get is a release: patch for fixes, minor for
+  features, major for breaking changes. Make it on the branch with `just release VERSION` (an
+  agent sets `RELEASE_TRAILER` to its Co-Authored-By line), merge the pull request with a merge
+  commit so the tag stays on main, wait for CI on main to go green, then
+  `git push origin vX.Y.Z` (the tag triggers .github/workflows/release.yml).
+- A pull request that touches only docs, tests or CI keeps its line(s) under
+  `## [Unreleased]` and makes no release.
