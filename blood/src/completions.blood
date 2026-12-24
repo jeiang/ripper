@@ -1,14 +1,6 @@
 /// The files in `completions/`. `just blood-completions` writes this one.
 namespace rip
 
-pub fn Shell.completions(s: Shell) -> str {
-    match s {
-        .Bash => BASH
-        .Zsh => ZSH
-        .Fish => FISH
-    }
-}
-
 priv const BASH: str = r#"# Completions for rip. Written by hand: bash's own completion generators
 # have nothing built in for a first word that is sometimes a subcommand and
 # sometimes a file, and rip mixes the two (docs/design.md §2.1). This file

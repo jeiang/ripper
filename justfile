@@ -20,6 +20,28 @@ check:
 fmt:
 	cargo fmt
 
+# The port to Blood (blood/README.md), as the static binary blood/.blood/rip (Linux)
+blood-build: blood-completions
+	cd blood && blood build rip.main --opt s --lto full --target {{arch()}}-unknown-linux-musl -o .blood/rip
+
+# Its own tests, and then the sandbox tests on its binary (Linux)
+blood-test: blood-build
+	cd blood && blood lint
+	cd blood && blood test
+	RIP_BIN={{justfile_directory()}}/blood/.blood/rip cargo test --test '*'
+
+# Blood cannot include a file in a program, so this copies completions/ into its source.
+blood-completions:
+	#!/usr/bin/env bash
+	set -eu
+	exec > blood/src/completions.blood
+	printf '/// The files in `completions/`. `just blood-completions` writes this one.\nnamespace rip\n'
+	for s in BASH:rip.bash ZSH:_rip FISH:rip.fish; do
+		printf '\npriv const %s: str = r#"' "${s%:*}"
+		cat "completions/${s#*:}"
+		printf '"#\n'
+	done
+
 # Bump Cargo.toml/Cargo.lock, move CHANGELOG.md's Unreleased section into
 # vVERSION, commit and tag locally. Never pushes -- see AGENTS.md.
 release VERSION:
