@@ -909,6 +909,58 @@ fn refusals() {
     assert!(sandbox.host("/home/u/Downloads").join("realdir").is_dir());
 }
 
+/// Operands that follow each other in one directory share its open fd, route
+/// and topdir trash. The next directory must not.
+#[test]
+fn operands_of_several_directories() {
+    let uid = getuid().as_raw();
+    let sandbox = Sandbox::artemis();
+    let down = sandbox.host("/home/u/Downloads");
+    let docs = sandbox.host("/home/u/Documents");
+    let other = sandbox.host("/mnt/other");
+    std::fs::create_dir(other.join("sub")).unwrap();
+    for (dir, name) in [
+        (&down, "a"),
+        (&down, "b"),
+        (&docs, "c"),
+        (&other, "d"),
+        (&other, "sub/e"),
+        (&other, "sub/f"),
+        (&docs, "g"),
+    ] {
+        std::fs::write(dir.join(name), name).unwrap();
+    }
+
+    assert_ok(&sandbox.rip(
+        "/home/u/Downloads",
+        &[
+            "a",
+            "b",
+            "../Documents/c",
+            "/mnt/other/d",
+            "/mnt/other/sub/e",
+            "/mnt/other/sub/f",
+            "../Documents/g",
+        ],
+    ));
+
+    let home = sandbox.host("/home/u/.local/share/Trash");
+    let topdir = other.join(format!(".Trash-{uid}"));
+    for (trash, name, path) in [
+        (&home, "a", "/home/u/Downloads/a"),
+        (&home, "b", "/home/u/Downloads/b"),
+        (&home, "c", "/home/u/Documents/c"),
+        (&topdir, "d", "d"),
+        (&topdir, "e", "sub/e"),
+        (&topdir, "f", "sub/f"),
+        (&home, "g", "/home/u/Documents/g"),
+    ] {
+        assert!(trash.join("files").join(name).is_file(), "{name}");
+        let info = read_info(&trash.join(format!("info/{name}.trashinfo")));
+        assert!(info.contains(&format!("Path={path}\n")), "{info}");
+    }
+}
+
 #[test]
 fn parent_then_child() {
     let sandbox = Sandbox::artemis();

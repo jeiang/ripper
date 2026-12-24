@@ -10,7 +10,10 @@ and `rip` uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- Trashing is faster.
+- Trashing is faster. With 80 mounts, one file takes less than half as long,
+  1000 files about half as long, and 1000 files on another filesystem a tenth.
+- Trashing a file warns about a damaged trash directory only if it is on the
+  file's own filesystem.
 
 ### Fixed
 

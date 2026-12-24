@@ -17,7 +17,7 @@ use rustix::io::Errno;
 use rustix::process::getuid;
 
 use crate::info::{self, Scope};
-use crate::mounts::{self, Mounts};
+use crate::mounts::{self, Mount, Mounts};
 use crate::sys::{self, Ident, Lock, Policy, Remove};
 
 /// A `.trashinfo` is capped here (docs/design.md invariant re: FIFO-safe
@@ -394,24 +394,26 @@ fn finish_open(
     }))
 }
 
-/// The home trash first, then `.Trash/$uid` and `.Trash-$uid` at each mount
-/// point (skipping `autofs`: a lookup inside one starts an automount).
+/// Adds `.Trash/$uid` and `.Trash-$uid` at the mount points of `ms` to `out`
+/// (skipping `autofs`: a lookup inside one starts an automount).
 /// Deduplicated by the trash dir's `(dev, ino)`; the first path seen wins.
-#[allow(clippy::ptr_arg)]
-pub fn discover(home: Option<Trash>, ms: &Mounts, uid: u32, warn: &mut Vec<String>) -> Vec<Trash> {
-    let mut out: Vec<Trash> = home.into_iter().collect();
-    for m in ms.iter().filter(|m| m.fstype.as_bytes() != b"autofs") {
+pub fn discover<'a>(
+    out: &mut Vec<Trash>,
+    ms: impl Iterator<Item = &'a Mount>,
+    uid: u32,
+    warn: &mut Vec<String>,
+) {
+    for m in ms.filter(|m| m.fstype.as_bytes() != b"autofs") {
         let admin = m.point.join(".Trash");
         if sys::stat_at(CWD, &admin).is_ok_and(|a| a.is_dir() && a.sticky()) {
             let candidate = admin.join(uid.to_string());
             let result = open_trash(&candidate, &m.point, uid);
-            push_new(&mut out, result, &candidate, warn);
+            push_new(out, result, &candidate, warn);
         }
         let user_path = m.point.join(format!(".Trash-{uid}"));
         let result = open_trash(&user_path, &m.point, uid);
-        push_new(&mut out, result, &user_path, warn);
+        push_new(out, result, &user_path, warn);
     }
-    out
 }
 
 fn push_new(
@@ -513,7 +515,8 @@ pub fn load_all(ms: &Mounts, uid: u32) -> Result<(Vec<Trash>, Contents), String>
         warn.push(format!("skipping {}: {e}", home_path.display()));
         None
     });
-    let trashes = discover(home, ms, uid, &mut warn);
+    let mut trashes = Vec::from_iter(home);
+    discover(&mut trashes, ms.iter(), uid, &mut warn);
     let mut contents = load(&trashes);
     warn.append(&mut contents.warnings);
     contents.warnings = warn;

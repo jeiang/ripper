@@ -261,6 +261,16 @@ read-only is refused outright instead, the way `rm` is: it is never routed
 around through the copy fallback, since the mount that would not let it be
 overwritten will not let it be deleted either.
 
+A put looks for topdir trashes only at the mount points of its operand's
+filesystem: one elsewhere can hold the operand, or lie inside it, only across a
+mount point. So it warns only about damaged trash dirs there; the other commands
+look at every mount point.
+
+Operands that follow each other in one directory share what rip found out about
+it: its open fd, the trash it may lie in, its route to the home trash and its
+topdir trash. If the directory's path does not lead to it any more, rip opens it
+anew.
+
 Opening or creating a topdir trash (`.Trash`, `.Trash-$uid`, its own
 `files/`/`info/`) is entirely fd-relative and `O_NOFOLLOW` throughout, never
 re-resolved by path after the mount/subvolume checks: a symlink a concurrent
@@ -424,6 +434,7 @@ is mid-deletion through an open fd.
 | A read-only mount routed around through a writable alias | Refused up front (`own.ro`); `route()` skips a read-only candidate | `read_only_mount_is_refused_not_routed_around` |
 | An operand inside a trash discovery skipped (missing `info/`) reused | `topdir_trash`'s own inside-trash check, not only discovery's | `skipped_half_trash_is_still_refused_not_repaired_and_reused` |
 | `rip dir dir/f` moves `f` out of the trashed item | Each operand resolved just before it moves | `parent_then_child` |
+| An operand goes to the trash of the operand before it | Only operands that name the same directory share a `Parent` | `operands_of_several_directories` |
 | Source deleted before the copy is complete and durable | Box, then reserve, publish, `syncfs`, then removal | `copy_rollback_unreadable_file`, `copy_rollback_when_the_reservation_fails`, `ephemeral_root_copies` |
 | A source entry changed during the copy is deleted | Manifest keyed by path, verified against the finished copy (`verify_copy`) | `remove_tree` manifest units; `Manifest`/`verify_copy` unit tests |
 | A hard-linked tree is reported as changed | mtime, not ctime | `copy_hardlinked_tree`; hard-link unit |
