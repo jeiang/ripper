@@ -7,6 +7,8 @@ and `rip` uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-24
+
 ### Changed
 
 - Trashing is faster. With 80 mounts, one file takes less than half as long,
