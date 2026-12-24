@@ -8,6 +8,10 @@ and `rip` uses [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 
+### Changed
+
+- Trashing is faster.
+
 ### Fixed
 
 - Trashing works when the home trash is a symlink, instead of failing with "Not

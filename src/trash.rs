@@ -498,7 +498,7 @@ fn local_ctime(m: &sys::Meta) -> civil::DateTime {
     let (secs, nanos) = m.ctime;
     jiff::Timestamp::new(secs, nanos as i32)
         .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
-        .to_zoned(jiff::tz::TimeZone::system())
+        .to_zoned(sys::LOCAL_ZONE.clone())
         .datetime()
 }
 

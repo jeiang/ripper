@@ -487,7 +487,8 @@ from a single process, or a scope well beyond "small and direct":
 src/main.rs     CLI types, argv pre-scan, config, prompts, display helpers, Cx, dispatch, exit codes
 src/mounts.rs   [pure] mountinfo parser, FsId, path translation, mount refusals, route candidates
 src/sys.rs      Dev/Ident/Meta, statx, open helpers, fd_path, rename_noreplace, lock, route, walk,
-                remove_tree, cp_archive, make_box and its StagingBox guard, syncfs, raise_nofile
+                remove_tree, cp_archive, make_box and its StagingBox guard, syncfs, the local time
+                zone, raise_nofile
 src/info.rs     [pure] .trashinfo encode/parse, Path= codec, dates, Scope, original()/path_field(), collision names
 src/trash.rs    Trash, home trash, discovery, load, Reserved guard, staging, tombstones, delete_batch, discard_verified
 src/put.rs      rip FILE...: resolution, refusals, choose(), topdir trash, rename, copy fallback
