@@ -102,7 +102,8 @@ priv fn rip(words: Vec<str>) -> u8 needs { World } {
     run(args)
 }
 
-/// Whether the file that was at `path` is still there with `text` in it, or beside it, or in a trash directory from which rip would bring it back.
+/// Whether the file that was at `path` is still there with `text` in it, or beside it, or in a trash directory
+/// from which rip would bring it back.
 priv fn is_safe(path: str, text: str) -> bool needs { World, Disk } fails { Fault } {
     let all = Disk.list_all("/")
     if all.contains("$path $text") || all.contains("$path~1 $text") { return true }

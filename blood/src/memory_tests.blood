@@ -398,8 +398,8 @@ pub shareable service Disk {
     fn changes() -> u64;
     /// Lets `after` more calls change something, and then makes trouble.
     fn trouble(after: u64, what: Trouble);
-    /// Starts again after the trouble. The power went too, and volume `lost`, counted from 1, keeps only what was synced. 0 is none of them:
-    /// with journals of their own, one may have written what another had not.
+    /// Starts again after the trouble. The power went too, and volume `lost`, counted from 1, keeps only what
+    /// was synced. 0 is none of them: with journals of their own, one may have written what another had not.
     fn restart(lost: u64);
     /// Takes what is on the disks now as safely there.
     fn sync_all();

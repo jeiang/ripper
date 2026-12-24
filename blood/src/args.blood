@@ -149,7 +149,8 @@ priv fn is_option(word: [u8]) -> bool { word.len() > 1 && word[0] == '-' }
 /// Reads the words of `c` from `i` on. Ends early after the name of a subcommand, if there is one.
 priv fn Args.read(mut a: Args, words: [std.bytes.Bytes], mut i: u64, c: Command, has_command: bool) fails { Stop } {
     let given: u64 = a.flags.len()
-    // An option whose value is still to come. The words after it are read first, since what is wrong with them comes first.
+    // An option whose value is still to come. The words after it are read first, since what is wrong with them
+    // comes first.
     let waiting: Option<Flag> = .None
     let only_operands = false
     while i < words.len() {

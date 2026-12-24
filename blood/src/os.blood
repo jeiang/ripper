@@ -113,8 +113,9 @@ pub service Os default Os.Live {
     fn cwd() -> std.bytes.Bytes fails { Fault };
     fn uid() -> u32;
     fn pid() -> i32;
-    /// Makes the process fit for rip: a file that it opens cannot become standard output, a pipe that nobody reads makes
-    /// writing fail and does not end rip half way, and there may be a descriptor open for each level of a deep tree.
+    /// Makes the process fit for rip: a file that it opens cannot become standard output, a pipe that nobody
+    /// reads makes writing fail and does not end rip half way, and there may be a descriptor open for each
+    /// level of a deep tree.
     fn prepare();
     /// Copies a tree with GNU `cp -a`. Both names are looked up through the open directories, so a
     /// path that changes meanwhile does not matter.

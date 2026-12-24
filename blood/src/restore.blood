@@ -45,8 +45,8 @@ priv fn Contents.items_below(c: Contents, a: Args, cwd: [u8]) -> Vec<u64> {
     [k for k in 0..c.entries.len() if c.entries[k].original is .Some(_) && (everything || is_below(cwd, c.original(k)))]
 }
 
-/// An operand of `restore` or `purge` as an absolute path. Links are followed as they were when it was trashed: in its directory, which may be
-/// gone by now, but not the last one.
+/// An operand of `restore` or `purge` as an absolute path. Links are followed as they were when it was trashed:
+/// in its directory, which may be gone by now, but not the last one.
 priv fn resolve_operand(cwd: [u8], operand: [u8]) -> std.bytes.Bytes needs { Os } {
     let path = clean(if operand.starts_with(b"/") { copy_of(operand) } else { join(cwd, operand) })
     let (dir, name) = split_last(path)
@@ -83,7 +83,8 @@ priv fn Contents.entry_at(c: Contents, ts: [Trash], path: [u8], orphans: bool, v
     }
 }
 
-/// What the operands name, or what the person picks if there are none. Fails before anything is changed if one of them names nothing.
+/// What the operands name, or what the person picks if there are none. Fails before anything is changed if one
+/// of them names nothing.
 priv fn Contents.choose(c: Contents, ctx: Context, a: Args, ts: [Trash], verb: str, orphans: bool) -> Vec<u64> needs { World } fails { Fault } {
     if a.operands.is_empty() {
         let pool = c.items_below(a, ctx.cwd)
@@ -167,8 +168,8 @@ pub fn undo(c: Context, a: Args) -> bool needs { World } fails { Fault } {
     all.restore_all(c, a, ts.view_linear(), move items)
 }
 
-/// Restores what is in `chosen`, a directory before what was in it. What was in one that did not come back stays in the trash too, or
-/// it would get a new directory in its place.
+/// Restores what is in `chosen`, a directory before what was in it. What was in one that did not come back
+/// stays in the trash too, or it would get a new directory in its place.
 priv fn Contents.restore_all(c: Contents, ctx: Context, a: Args, ts: [Trash], move chosen: Vec<u64>) -> bool needs { World } {
     chosen.sort_unstable_by { x, y =>
         let (p, q) = (c.original(x), c.original(y))
@@ -223,16 +224,19 @@ priv fn Made.close(move m: Made) needs { Os } {
     Os.close(move above)
 }
 
-/// Opens `path` below `base`, and makes what is missing. If `beneath`, no link in it can lead out of `base`.
-priv fn open_target(base: At, path: [u8], beneath: bool) -> Target needs { Os } fails { Fault } {
-    let first = try Os.open_below(base, if path.is_empty() { b"."[..] } else { path }, beneath)
+/// Opens the directory `path`, and makes what is missing of it. It is either absolute, or starts from `base`,
+/// and then no link in it can lead out.
+priv fn open_target(base: At, path: [u8]) -> Target needs { Os } fails { Fault } {
+    let beneath = !path.starts_with(b"/")
+    let start = if beneath { b"."[..] } else { path[..1] }
+    let first = try Os.open_below(base, if path.is_empty() { start } else { path }, beneath)
     match move first {
         .Ok(dir) => return Target { dir: move dir, made: Vec.new_linear<Made>() }
         .Err(e) => if !e.is(std.os.ENOENT) { fail e }
     }
-    let t = Target { dir: Os.open_below(base, b".", beneath)?, made: Vec.new_linear<Made>() }
+    let t = Target { dir: Os.open_below(base, start, beneath)?, made: Vec.new_linear<Made>() }
     errdefer t.close(true)
-    let from: u64 = 0
+    let from: u64 = if beneath { 0 } else { 1 }
     while from < path.len() {
         let to = std.bytes.find_byte(path, from, path.len(), '/')
         let made = false
@@ -249,6 +253,14 @@ priv fn open_target(base: At, path: [u8], beneath: bool) -> Target needs { Os } 
     move t
 }
 
+/// Opens the directory `path` of the volume that `t` is for. Whoever wrote the `.trashinfo`, that is where it ends.
+priv fn Trash.open_beneath(t: Trash, path: [u8]) -> Target needs { Os } fails { Fault } {
+    let base = t.open_base()?
+    defer Os.close(move base)
+    let rest = below(t.base, path) ?? fail .Why("its original path is outside the topdir")
+    open_target(at(base), if rest.is_empty() { rest } else { rest[1..] })?
+}
+
 /// Renames to `new`, or if `rename` to the first name like it that is free. Answers the name.
 priv fn rename_free(from: At, name: [u8], to: At, new: [u8], rename: bool) -> std.bytes.Bytes needs { Os } fails { Fault } {
     for k in 0..100_000u64 {
@@ -259,19 +271,14 @@ priv fn rename_free(from: At, name: [u8], to: At, new: [u8], rename: bool) -> st
     fail .Why("no free name")
 }
 
-/// Restores `e`, which was at `path`, and answers where it is now, or `.None` if the person did not want it copied. It is renamed if a mount shows both
-/// places. Otherwise it is copied, and the copy is on disk before the entry goes.
+/// Restores `e`, which was at `path`, and answers where it is now, or `.None` if the person did not want it
+/// copied. It is renamed if a mount shows both places. Otherwise it is copied, and the copy is on disk before
+/// the entry goes.
 priv fn Contents.restore_one(c: Contents, ctx: Context, a: Args, t: Trash, e: Entry, path: [u8]) -> Option<std.bytes.Bytes> needs { World } fails { Fault } {
     let (up, name) = split_last(path)
     if name.is_empty() { fail .Why("bad original path") }
     let rename = a.has(.Rename)
-    let base = if t.scope == .Home { Os.open(.Cwd, b"/", .Pin)? } else { t.open_base()? }
-    defer Os.close(move base)
-    let start = if t.scope == .Home { up[1..] } else {
-        let rest = below(t.base, up) ?? fail .Why("its original path is outside the topdir")
-        if rest.is_empty() { rest } else { rest[1..] }
-    }
-    let target = open_target(at(base), start, t.scope == .Topdir)?
+    let target = if t.scope == .Home { open_target(.Cwd, up)? } else { t.open_beneath(up)? }
     let kept = false
     defer target.close(!kept)
     let to = at(target.dir)

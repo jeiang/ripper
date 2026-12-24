@@ -186,7 +186,8 @@ priv fn Walk.check_entry(mut w: Walk, dir: At, entry: NameAt, m: Meta, uid: u32,
     if m.is_file() && (try Os.access(dir, w.tree.names.view(entry), 4)) is .Err(_) { w.note("${escape(path)} is not readable") }
 }
 
-/// Walks `dir/name`, a copy of this tree, and marks what it holds as the walk saw it. Until then nothing may be deleted.
+/// Walks `dir/name`, a copy of this tree, and marks what it holds as the walk saw it. Until then nothing may be
+/// deleted.
 pub fn Tree.verify(mut t: Tree, dir: At, name: [u8]) needs { Os } fails { Fault } {
     let top = Os.stat(dir, name)?
     let names = Names.new()

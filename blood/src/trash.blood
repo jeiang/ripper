@@ -5,7 +5,7 @@ pub linear struct Trash {
     scope: Scope
     /// Where it was found. Links to the home trash are followed.
     path: std.bytes.Bytes
-    /// What a relative `Path=` starts from: `$$XDG_DATA_HOME` for the home trash, and otherwise the mount point.
+    /// What a relative `Path=` starts from: `$XDG_DATA_HOME` for the home trash, and otherwise the mount point.
     base: std.bytes.Bytes
     dir: std.os.Fd
     files: std.os.Fd
@@ -26,7 +26,7 @@ pub fn close_all(move ts: Vec<Trash>) needs { Os } { ts.drain_with { move t => t
 /// Whether `e` only means that there is no trash directory for this user.
 priv fn means_none(e: Fault) -> bool { e.is(std.os.ENOENT) || e.is(std.os.EACCES) || e.is(std.os.ENOTDIR) || e.is(std.os.ELOOP) }
 
-/// `$$XDG_DATA_HOME/Trash`, or `~/.local/share/Trash` if that is not set to an absolute path.
+/// `$XDG_DATA_HOME/Trash`, or `~/.local/share/Trash` if that is not set to an absolute path.
 pub fn home_trash_path() -> std.bytes.Bytes needs { std.sys.Env } fails { Fault } {
     if absolute_var("XDG_DATA_HOME") is .Some(data) { return join(data, b"Trash") }
     join(home_dir()?, b".local/share/Trash")
@@ -90,7 +90,7 @@ priv fn make_parents(path: [u8]) needs { Os } fails { Fault } {
     }
 }
 
-/// Opens the trash of a mount: `$$topdir/.Trash/$$uid` or `$$topdir/.Trash-$$uid`.
+/// Opens the trash of a mount: `$topdir/.Trash/$uid` or `$topdir/.Trash-$uid`.
 priv fn open_topdir(path: [u8], base: [u8], uid: u32) -> Option<Trash> needs { Os } fails { Fault } {
     let dir = Os.open(.Cwd, path, .Dir) catch { e => { if means_none(e) { return .None } else { fail e } } }
     finish_open(move dir, .Topdir, copy_of(path), copy_of(base), uid, false)?
@@ -122,8 +122,8 @@ priv fn finish_open(move dir: std.os.Fd, scope: Scope, move path: std.bytes.Byte
     .Some(Trash { scope, path: move path, base: move base, dir: move dir, files: move files, info: move info, is, files_are })
 }
 
-/// Adds the trash directories of every mount, or only of those of filesystem `fs`, to `out`. The same directory can show up at several
-/// places; the first counts.
+/// Adds the trash directories of every mount, or only of those of filesystem `fs`, to `out`. The same directory
+/// can show up at several places; the first counts.
 pub fn discover(ms: Mounts, fs: Option<u64>, uid: u32, mut out: Vec<Trash>, mut warnings: Vec<str>) needs { Os } {
     let (own, shared) = (".Trash-$uid", "$uid")
     for m in ms.all {
@@ -418,8 +418,8 @@ pub fn rename_fresh(from: At, name: [u8], to: At, new: [u8]) needs { Os } fails 
 /// The most names to try before giving up.
 priv const TRIES: u64 = 100_000
 
-/// Moves `from/name` to `files/` of `t`, which is also open as `to`, as `wanted` or that name with a number. Its `.trashinfo`, with
-/// `text`, is there first, and goes again if the move fails. Answers the name.
+/// Moves `from/name` to `files/` of `t`, which is also open as `to`, as `wanted` or that name with a number.
+/// Its `.trashinfo`, with `text`, is there first, and goes again if the move fails. Answers the name.
 pub fn Trash.take_in(t: Trash, from: At, name: [u8], to: At, wanted: [u8], text: [u8]) -> std.bytes.Bytes needs { Os } fails { Fault } {
     for k in 0..TRIES {
         let taken = candidate(wanted, k, SUFFIX.len())
@@ -483,8 +483,9 @@ priv fn make_movable(dir: At, name: [u8], m: Meta) needs { Os } {
     if m.is_dir() && m.mode & 0o200 == 0 && m.uid == Os.uid() { let _ = try add_mode(dir, name, m, 0o200) }
 }
 
-/// Deletes the entry `name`, which rip itself made or has just restored a copy of, as long as it is still `file` with `note`. The
-/// caller holds the lock, which other puts and restores share, so the name may have a new owner: then that is put back.
+/// Deletes the entry `name`, which rip itself made or has just restored a copy of, as long as it is still
+/// `file` with `note`. The caller holds the lock, which other puts and restores share, so the name may have a
+/// new owner: then that is put back.
 pub fn Contents.discard_entry(c: Contents, t: Trash, ms: Mounts, name: [u8], file: FileId, note: Note) needs { Os } fails { Fault } {
     let m = Os.stat(at(t.files), name)?
     if conflict_in(t, ms, Os.read_link(fd_link(at(t.files)))?, name, m) is .Some(why) { fail .Why("cannot remove the trash copy: it $why") }
@@ -506,8 +507,9 @@ pub struct Report { deleted: u64 = 0, kept: Vec<Kept> = [] }
 
 priv fn Report.keep(mut r: Report, path: [u8], why: str) { r.kept.push(Kept { path: copy_of(path), why: why.clone() }) }
 
-/// Deletes entries and dangling `.trashinfo` files of `t` for good, and if `tidy`, what a crash left in its staging directory. The lock is only held
-/// while they move out of the way, so that a put does not wait for a big tree, and nobody can restore half of one.
+/// Deletes entries and dangling `.trashinfo` files of `t` for good, and if `tidy`, what a crash left in its
+/// staging directory. The lock is only held while they move out of the way, so that a put does not wait for a
+/// big tree, and nobody can restore half of one.
 pub fn Contents.delete(c: Contents, t: Trash, ms: Mounts, entries: [u64], dangling: [u64], tidy: bool) -> Report needs { Os, std.sys.Stdio } {
     let r = Report {}
     // A read-only trash that has nothing to delete must not fail for want of a directory.
@@ -568,7 +570,8 @@ priv fn Contents.delete_dangling(c: Contents, t: Trash, d: Dangling, mut r: Repo
     }
 }
 
-/// Gives what is in the staging directory names of this process: a later put with the same process id could otherwise take one that is about to go.
+/// Gives what is in the staging directory names of this process: a later put with the same process id could
+/// otherwise take one that is about to go.
 priv fn bury_leftovers(staging: At, mut next: u64, mut tombs: Names) needs { Os } {
     let names = Names.new()
     let _ = try names.read(staging)

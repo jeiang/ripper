@@ -6,13 +6,15 @@ namespace rip
 pub struct Candidate {
     entry: u64
     date: std.time.DateTime
-    /// Whether the date is that of a run of rip, which trashed all items that have it. The date of an orphan comes from another clock.
+    /// Whether the date is that of a run of rip, which trashed all items that have it. The date of an orphan
+    /// comes from another clock.
     is_item: bool
 }
 
-/// Chooses from `cs`, which has the newest first: everything from the answer on goes, and the second answer is how big that is, if all of it was
-/// measured. Without a limit everything goes. Otherwise what is older than `cutoff` does, and what does not fit into `most` bytes with all that is
-/// newer. Items of one run stay or go together. Measures only as far as it needs to.
+/// Chooses from `cs`, which has the newest first: everything from the answer on goes, and the second answer is
+/// how big that is, if all of it was measured. Without a limit everything goes. Otherwise what is older than
+/// `cutoff` does, and what does not fit into `most` bytes with all that is newer. Items of one run stay or go
+/// together. Measures only as far as it needs to.
 pub fn choose_doomed(cs: [Candidate], cutoff: Option<std.time.DateTime>, most: Option<u64>, size: Candidate -> u64) -> (u64, Option<u64>) fails { Fault } {
     let from = if cutoff is .None && most is .None { 0 } else { cs.len() }
     if cutoff is .Some(cut) {

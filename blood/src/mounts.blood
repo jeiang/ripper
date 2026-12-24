@@ -13,7 +13,8 @@ pub struct Mount {
     point: Span
     /// Whether this mount is read-only, whatever its filesystem is.
     ro: bool
-    /// Whether it can hold a trash directory. Not one that mounts something when it is looked into, nor the kernel's own.
+    /// Whether it can hold a trash directory. Not one that mounts something when it is looked into, nor the
+    /// kernel's own.
     holds_files: bool
     /// Where the mount point is: the filesystem of the parent mount, and the path in it.
     under: Option<(u64, Span)>

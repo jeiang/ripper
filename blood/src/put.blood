@@ -1,4 +1,5 @@
-/// `rip FILE...`: what may be trashed, which trash it goes to, and the copy for what has none. docs/design.md §3 and §5.
+/// `rip FILE...`: what may be trashed, which trash it goes to, and the copy for what has none. docs/design.md
+/// §3 and §5.
 namespace rip
 
 /// Where something goes: `dev` is one for each btrfs subvolume, and `fs` one for each filesystem.
@@ -15,7 +16,8 @@ priv fn place_for(dev: u64, fs: u64, home_dev: u64, home_fs: u64) -> Place {
 
 /// The trash directories, and what else is the same for all operands.
 priv linear struct Batch {
-    /// The home trash, and then those of the filesystems in `searched`. An operand can only be in one on its own filesystem, or have it inside.
+    /// The home trash, and then those of the filesystems in `searched`. An operand can only be in one on its
+    /// own filesystem, or have it inside.
     trashes: Vec<Trash>
     searched: Vec<u64> = []
     home_files: std.bytes.Bytes
@@ -96,7 +98,8 @@ priv fn Parent.close(move p: Parent) needs { Os } {
     close_route(move route)
 }
 
-/// Finds the trash directory that `path`, which is `is`, is or is in. Compares files, not paths: another mount may show it elsewhere.
+/// Finds the trash directory that `path`, which is `is`, is or is in. Compares files, not paths: another mount
+/// may show it elsewhere.
 priv fn trash_around(ts: [Trash], path: [u8], is: Meta) -> Option<u64> needs { Os } {
     let dir = path
     let file = is.file
@@ -214,8 +217,8 @@ priv fn put_one(c: Context, a: Args, mut b: Batch, mut parent: Option<Parent>, a
 
 priv const CROSSED: str = "the rename crossed a filesystem boundary"
 
-/// Renames `from/name`, which is at `path`, into `t`, whose `files/` is also open as `to`. Answers where it is, or `.None` if that
-/// takes a copy.
+/// Renames `from/name`, which is at `path`, into `t`, whose `files/` is also open as `to`. Answers where it is,
+/// or `.None` if that takes a copy.
 priv fn move_in(t: Trash, from: At, name: [u8], to: At, path: [u8], date: std.time.DateTime) -> Option<std.bytes.Bytes> needs { World } fails { Fault } {
     t.lock(std.os.LOCK_SH)?
     defer t.unlock()
@@ -223,8 +226,9 @@ priv fn move_in(t: Trash, from: At, name: [u8], to: At, path: [u8], date: std.ti
     .Some(join(join(t.path, b"files"), taken))
 }
 
-/// Which of the trashes is for mount `own`, made if there is none, or why there can be none. Fails if `path` is already in it: the batch
-/// does not know a trash that is damaged, and mending it would trash `path` a second time.
+/// Which of the trashes is for mount `own`, made if there is none, or why there can be none. Fails if `path` is
+/// already in it: the batch does not know a trash that is damaged, and mending it would trash `path` a second
+/// time.
 priv fn Batch.need_topdir(mut b: Batch, c: Context, own: Mount, m: Meta, path: [u8]) -> Result<u64, str> needs { World } fails { Fault } {
     if b.topdir is .Some(t) && t.mnt == own.id && t.dev == m.file.dev { return .Ok(t.trash) }
     let point = c.mounts.path(own.point)
@@ -243,8 +247,8 @@ priv fn Batch.need_topdir(mut b: Batch, c: Context, own: Mount, m: Meta, path: [
 
 priv linear struct Found { dir: std.os.Fd, path: std.bytes.Bytes }
 
-/// Opens the trash directory of the mount at `point`, or makes it. Every name is looked up in a directory that is open, and never through a
-/// link, or someone who can write there could lead rip elsewhere.
+/// Opens the trash directory of the mount at `point`, or makes it. Every name is looked up in a directory that
+/// is open, and never through a link, or someone who can write there could lead rip elsewhere.
 priv fn find_topdir(point: [u8], own: Mount, m: Meta, uid: u32) -> Found needs { World } fails { Fault } {
     let top = Os.open(.Cwd, point, .Pin)?
     defer Os.close(move top)
@@ -294,7 +298,8 @@ priv fn open_or_make(dir: At, name: [u8]) -> std.os.Fd needs { Os } fails { Faul
     } }
 }
 
-/// Completes the trash directory `dir`. What was opened decides, not its path: all of it must be on mount `own` and on the subvolume of `m`.
+/// Completes the trash directory `dir`. What was opened decides, not its path: all of it must be on mount `own`
+/// and on the subvolume of `m`.
 priv fn open_topdir_parts(move dir: std.os.Fd, move path: std.bytes.Bytes, base: [u8], own: Mount, m: Meta) -> Trash needs { Os } fails { Fault } {
     errdefer Os.close(move dir)
     let shown = escape(path)
@@ -333,14 +338,14 @@ priv fn copy_home(c: Context, a: Args, b: Batch, from: At, name: [u8], path: [u8
     let taken = store_copy(home, from, name, mut w.tree, write_note(.Home, home.base, path, b.date))?
     let to = join(join(home.path, b"files"), taken)
     // What was just stored, to delete exactly that if the original stays.
-    let c2 = Contents.new()
-    let note = read_note_file(home, taken, .Act, mut c2.notes)
+    let own = Contents.new()
+    let note = read_note_file(home, taken, .Act, mut own.notes)
     let stored = try Os.stat(at(home.files), taken)
     Os.syncfs(at(home.files))?
 
     let gone = remove_copied(from, name, m.mnt, w.tree)
     if !gone.any {
-        if stored is .Ok(s) && note is .Some(n) { c2.discard_entry(home, c.mounts, taken, s.file, n)? }
+        if stored is .Ok(s) && note is .Some(n) { own.discard_entry(home, c.mounts, taken, s.file, n)? }
         fail .Why("it changed while it was copied; left it untouched (${summary(gone.kept)})")
     }
     if !gone.kept.is_empty() {
@@ -349,7 +354,8 @@ priv fn copy_home(c: Context, a: Args, b: Batch, from: At, name: [u8], path: [u8
     .Copied { to, size: w.size }
 }
 
-/// Copies `from/name` into a staging box of `home`, notes in `tree` what the copy holds, and moves it to `files/`. Answers its name there.
+/// Copies `from/name` into a staging box of `home`, notes in `tree` what the copy holds, and moves it to
+/// `files/`. Answers its name there.
 priv fn store_copy(home: Trash, from: At, name: [u8], mut tree: Tree, note: [u8]) -> std.bytes.Bytes needs { Os } fails { Fault } {
     let .Some(staging) = home.staging(true)? else { fail .Os(std.os.ENOENT) }
     defer Os.close(move staging)

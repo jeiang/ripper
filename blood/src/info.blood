@@ -47,7 +47,8 @@ pub fn read_note(text: [u8], scope: Scope, base: [u8], mut out: std.bytes.Bytes)
     .Some((original(text[p.start..p.end], scope, base, mut out)?, when))
 }
 
-/// Decodes a `Path=` and adds the absolute path to `out`. Refuses `..`, and anything not below `base` in the trash of a mount.
+/// Decodes a `Path=` and adds the absolute path to `out`. Refuses `..`, and anything not below `base` in the
+/// trash of a mount.
 priv fn original(field: [u8], scope: Scope, base: [u8], mut out: std.bytes.Bytes) -> Option<Span> {
     let start = out.len()
     let absolute = field.starts_with(b"/") || field.starts_with(b"%2F") || field.starts_with(b"%2f")
@@ -72,7 +73,8 @@ priv fn original(field: [u8], scope: Scope, base: [u8], mut out: std.bytes.Bytes
     .None
 }
 
-/// Drops the slashes and `.` parts that the absolute path from `start` on does not need. Answers whether it is free of `..`, which stays.
+/// Drops the slashes and `.` parts that the absolute path from `start` on does not need. Answers whether it is
+/// free of `..`, which stays.
 priv fn tidy(mut text: std.bytes.Bytes, start: u64) -> bool {
     let free = true
     let (from, to) = (start + 1, start + 1)
