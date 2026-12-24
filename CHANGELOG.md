@@ -10,12 +10,12 @@ and `rip` uses [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - Trashing is faster. With 80 mounts, one file takes less than half as long,
-  1000 files take a third to a half less time, and 1000 files on another
-  filesystem a tenth of the time.
+  1000 files take about a third less time, and 1000 files on another filesystem
+  a tenth of the time.
 - `restore` and `purge` of 1000 paths take a third to a half less time, and
   `list`, `undo` and `empty` read a large trash faster.
-- Trashing a file warns about a damaged trash directory only if it is on the
-  file's own filesystem.
+- Trashing a file warns about damaged trash directories only on the filesystems
+  that its path runs through.
 
 ### Fixed
 

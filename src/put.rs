@@ -344,8 +344,17 @@ struct Parent {
 
 impl Parent {
     /// Whether `path` leads to it now.
-    fn is_there(&self) -> bool {
-        sys::stat(&self.path).is_ok_and(|m| m.id == self.id)
+    fn is_at(&self, path: &Path) -> bool {
+        sys::stat(path).is_ok_and(|m| m.id == self.id)
+    }
+
+    /// Whether `Session::open_parent` would find the same directory in the
+    /// same place for `arg`: `arg` may lead through a symlink.
+    fn is_current(&self, arg: &Path) -> bool {
+        self.arg == arg
+            && self.is_at(arg)
+            && sys::fd_path(&self.fd).is_ok_and(|p| p == self.path)
+            && self.is_at(&self.path)
     }
 }
 
@@ -383,9 +392,7 @@ impl Session {
         &self.trashes[0]
     }
 
-    /// Finds the topdir trashes on filesystem `fs`, the first time an operand
-    /// is on it. One elsewhere can hold the operand, or be inside it, only
-    /// across a mount point.
+    /// Finds the topdir trashes on filesystem `fs`, once.
     fn search(&mut self, cx: &Cx, fs: FsId) {
         if self.searched.contains(&fs) {
             return;
@@ -423,10 +430,11 @@ impl Session {
             route: None,
             topdir: None,
         };
-        if !p.is_there() {
+        if !p.is_at(&p.path) {
             return Err("its parent directory moved while trashing".into());
         }
-        if let Some(m) = cx.mounts.by_id(p.id.mnt) {
+        // Not only its own: that may be mounted inside a trash.
+        for m in cx.mounts.iter().filter(|m| p.path.starts_with(&m.point)) {
             self.search(cx, m.fs);
         }
         p.trash = p
@@ -653,8 +661,7 @@ fn split_arg(arg: &Path) -> Result<(PathBuf, OsString, bool), PutErr> {
 
 fn put_one(cx: &Cx, opts: &PutOpts, s: &mut Session, arg: &Path) -> Result<Done, PutErr> {
     let (parent, name, slash) = split_arg(arg)?;
-    let last = s.parent.take();
-    let mut p = match last.filter(|p| p.arg == parent && p.is_there()) {
+    let mut p = match s.parent.take().filter(|p| p.is_current(&parent)) {
         Some(p) => p,
         None => s.open_parent(cx, parent)?,
     };
@@ -733,8 +740,12 @@ fn put_in(
             }
         }
         Choice::Topdir => {
-            let same_place = |t: &Trash| t.id.mnt == own.id && t.id.dev == st.id.dev;
-            let found = match p.topdir.filter(|&i| same_place(&s.trashes[i])) {
+            let is_current = |t: &Trash| {
+                t.id.mnt == own.id
+                    && t.id.dev == st.id.dev
+                    && sys::stat_at(CWD, t.path.join("files")).is_ok_and(|m| m.id == t.files_id)
+            };
+            let found = match p.topdir.filter(|&i| is_current(&s.trashes[i])) {
                 Some(i) => Ok(i),
                 None => topdir_trash(own, &st, cx.uid, &path).map(|t| s.add(t)),
             };
