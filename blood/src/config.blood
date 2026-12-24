@@ -1,0 +1,85 @@
+/// `config.toml`. rip has two settings, both strings, and refuses a file that holds anything else.
+namespace rip
+
+/// What to do with something whose filesystem has no trash for it.
+@derive(Copy, Eq)
+pub enum Fallback { Copy, Refuse }
+
+pub struct Config {
+    path: std.bytes.Bytes
+    fallback: Fallback = .Copy
+    /// The most bytes to copy without asking.
+    copy_threshold: u64 = 524_288_000
+}
+
+/// Reads the file that was named, or `ripper/config.toml` in the user's configuration directory if there is one.
+pub fn load_config(named: Option<std.bytes.Bytes>) -> Config needs { World } fails { Fault } {
+    // Also for a file that was named: rip runs only with a usable HOME.
+    let home = home_dir()?
+    let base = absolute_var("XDG_CONFIG_HOME") ?? join(home, b".config")
+    let path = if named is .Some(n) { n.clone() } else { join(base, b"ripper/config.toml") }
+    let text = read_file(path) catch { e => {
+        if named is .None && e.is(std.os.ENOENT) { return Config { path } }
+        fail .Why("${std.text.from_utf8_lossy(path)}: $e")
+    } }
+    read_config(path, text) catch { e => fail .Why("${std.text.from_utf8_lossy(path)}: $e") }
+}
+
+/// Reads TOML, as far as two settings go: comments, and `key = "value"` with either kind of quotes.
+pub fn read_config(path: [u8], text: [u8]) -> Config fails { Fault } {
+    let c = Config { path: copy_of(path) }
+    if !std.bytes.is_valid_utf8(text) { fail .Why("stream did not contain valid UTF-8") }
+    let seen: Vec<str> = []
+    let from: u64 = 0
+    let number: u64 = 0
+    while from < text.len() {
+        let end = std.bytes.find_byte(text, from, text.len(), '\n')
+        let line = text[from..end]
+        from = end + 1
+        number += 1
+        let i: u64 = 0
+        skip_indent(line, mut i)
+        if is_done(line, i) { continue }
+        let wrong = Fault.Why("line $number: expected `key = \"value\"`")
+        let table = i < line.len() && line[i] == '['
+        if table { i += 1 }
+        let key = read_word(line, mut i) ?? fail wrong
+        if key != "fallback" && key != "copy_threshold" { fail .Why("unknown key ${escape(key)}") }
+        skip_indent(line, mut i)
+        if table || i == line.len() || line[i] != '=' { fail wrong }
+        i += 1
+        skip_indent(line, mut i)
+        if seen.contains(key) { fail .Why("line $number: duplicate key $key") }
+        seen.push(key.clone())
+        let start = i
+        let quoted = i < line.len() && (line[i] == '"' || line[i] == '\'')
+        let value = read_word(line, mut i) ?? ""
+        skip_indent(line, mut i)
+        let whole = quoted && is_done(line, i)
+        if key == "copy_threshold" && whole { c.copy_threshold = parse_size(value) catch { e => fail .Why("copy_threshold: $e") } }
+        else if whole && value == "copy" { c.fallback = .Copy }
+        else if whole && value == "refuse" { c.fallback = .Refuse }
+        else { fail .Why("invalid value for $key: ${escape(line[start..].trim_ascii_end())}") }
+    }
+    c
+}
+
+priv fn skip_indent(line: [u8], mut i: u64) { while i < line.len() && (line[i] == ' ' || line[i] == '\t') { i += 1 } }
+
+/// Whether nothing but a comment is left of `line`.
+priv fn is_done(line: [u8], i: u64) -> bool { i == line.len() || line[i] == '#' || (line[i] == '\r' && i + 1 == line.len()) }
+
+/// Reads a bare or quoted word. One with an escape in it is refused.
+priv fn read_word(line: [u8], mut i: u64) -> Option<str> {
+    if i == line.len() { return .None }
+    let start = i
+    let quote = line[i]
+    if quote == '"' || quote == '\'' {
+        let end = std.bytes.find_byte(line, i + 1, line.len(), quote)
+        if end == line.len() || (quote == '"' && std.bytes.find_byte(line, i, end, '\\') < end) { return .None }
+        i = end + 1
+        return .Some(std.text.from_utf8_lossy(line[start + 1..end]))
+    }
+    while i < line.len() && (line[i] == '_' || line[i] == '-' || std.text.is_ascii_alnum(line[i])) { i += 1 }
+    if i == start { .None } else { .Some(std.text.from_utf8_lossy(line[start..i])) }
+}

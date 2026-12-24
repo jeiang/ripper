@@ -1,0 +1,98 @@
+/// What `--help` prints.
+namespace rip
+
+pub fn Command.help(c: Command) -> str {
+    match c {
+        .Put => """
+            Move files to the freedesktop.org trash
+
+            Usage: rip [OPTIONS] [FILE]... [COMMAND]
+
+            Commands:
+              undo     Restore every item with the newest deletion date
+              list     List trashed items whose original path is under the current directory
+              restore  Restore items (no PATH: pick with fzf)
+              empty    Permanently delete trashed items (no filter: everything in every trash)
+              purge    Permanently delete chosen items (no PATH: pick with fzf)
+
+            Arguments:
+              [FILE]...  Files to trash; every word after `--` is a file
+
+            Options:
+              -r, --recursive      Ignored: trashing is always recursive [alias: -R]
+              -d, --dir            Ignored
+              -f, --force          Ignore missing files and never prompt
+              -i                   Prompt before trashing each item
+              -I                   Prompt once before trashing more than three items or any directory
+              -v, --verbose        Print each item as it is trashed
+                  --config <PATH>  Config file [default: $$XDG_CONFIG_HOME/ripper/config.toml]
+              -h, --help           Print help
+              -V, --version        Print version
+
+            A subcommand is recognized only as the first word (after an optional --config PATH).
+            To trash a file with a subcommand's name, write: rip -- NAME
+            """
+        .Undo => """
+            Restore every item with the newest deletion date
+
+            Usage: rip undo [OPTIONS]
+
+            Options:
+              -y, --yes
+                  --config <PATH>  Config file [default: $$XDG_CONFIG_HOME/ripper/config.toml]
+              -h, --help           Print help
+            """
+        .List => """
+            List trashed items whose original path is under the current directory
+
+            Usage: rip list [OPTIONS]
+
+            Options:
+              -a, --all
+              -0, --null           NUL-terminated records for scripts and completions
+                  --config <PATH>  Config file [default: $$XDG_CONFIG_HOME/ripper/config.toml]
+              -h, --help           Print help
+            """
+        .Restore => """
+            Restore items (no PATH: pick with fzf)
+
+            Usage: rip restore [OPTIONS] [PATH]...
+
+            Arguments:
+              [PATH]...
+
+            Options:
+              -a, --all
+                  --rename         If the original path exists, restore beside it as NAME~N
+              -y, --yes
+                  --config <PATH>  Config file [default: $$XDG_CONFIG_HOME/ripper/config.toml]
+              -h, --help           Print help
+            """
+        .Empty => """
+            Permanently delete trashed items (no filter: everything in every trash)
+
+            Usage: rip empty [OPTIONS]
+
+            Options:
+                  --older-than <DUR>
+                  --max-size <SIZE>
+              -y, --yes
+                  --config <PATH>     Config file [default: $$XDG_CONFIG_HOME/ripper/config.toml]
+              -h, --help              Print help
+            """
+        .Purge => """
+            Permanently delete chosen items (no PATH: pick with fzf)
+
+            Usage: rip purge [OPTIONS] [PATH]...
+
+            Arguments:
+              [PATH]...
+
+            Options:
+              -a, --all
+              -y, --yes
+                  --config <PATH>  Config file [default: $$XDG_CONFIG_HOME/ripper/config.toml]
+              -h, --help           Print help
+            """
+    }
+}

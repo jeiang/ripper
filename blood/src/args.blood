@@ -1,0 +1,281 @@
+/// The command line.
+namespace rip
+
+@derive(Copy, Eq)
+pub enum Command { Put, Undo, List, Restore, Empty, Purge }
+
+/// An option, whatever it was spelled as.
+@derive(Copy, Eq)
+pub enum Flag { Recursive, Dir, Force, Each, Once, Verbose, Config, Completions, Help, Version, Yes, All, Null, Rename, OlderThan, MaxSize }
+
+@derive(Copy)
+pub enum Shell { Bash, Zsh, Fish }
+
+pub struct Args {
+    command: Command = .Put
+    /// The options that were given, in order.
+    flags: Vec<Flag> = []
+    operands: Vec<std.bytes.Bytes> = []
+    config: Option<std.bytes.Bytes> = .None
+    completions: Option<Shell> = .None
+    older_than: Option<Age> = .None
+    max_size: Option<u64> = .None
+}
+
+pub fn Args.has(a: Args, f: Flag) -> bool { a.flags.contains(f) }
+
+/// Why nothing is run: there is only something to print, or the command line makes no sense.
+pub enum Stop { Print(str), Refuse(str) }
+
+/// How an option is written: its letter if it has one, its name, and what its value is called if it takes one.
+priv struct Spelling { letter: u8 = 0, name: str = "", value: str = "" }
+
+priv fn Flag.spelling(f: Flag) -> Spelling {
+    match f {
+        .Recursive => Spelling { letter: 'r', name: "recursive" }
+        .Dir => Spelling { letter: 'd', name: "dir" }
+        .Force => Spelling { letter: 'f', name: "force" }
+        .Each => Spelling { letter: 'i' }
+        .Once => Spelling { letter: 'I' }
+        .Verbose => Spelling { letter: 'v', name: "verbose" }
+        .Config => Spelling { name: "config", value: "PATH" }
+        .Completions => Spelling { name: "completions", value: "SHELL" }
+        .Help => Spelling { letter: 'h', name: "help" }
+        .Version => Spelling { letter: 'V', name: "version" }
+        .Yes => Spelling { letter: 'y', name: "yes" }
+        .All => Spelling { letter: 'a', name: "all" }
+        .Null => Spelling { letter: '0', name: "null" }
+        .Rename => Spelling { name: "rename" }
+        .OlderThan => Spelling { name: "older-than", value: "DUR" }
+        .MaxSize => Spelling { name: "max-size", value: "SIZE" }
+    }
+}
+
+/// The option as an error names it.
+priv fn Flag.shown(f: Flag) -> str {
+    let s = f.spelling()
+    if s.name.is_empty() { "-${if f == .Each { "i" } else { "I" }}" } else if s.value.is_empty() { "--${s.name}" } else { "--${s.name} <${s.value}>" }
+}
+
+priv fn Command.takes(c: Command, f: Flag) -> bool {
+    match f {
+        .Config | .Help => true
+        .Recursive | .Dir | .Force | .Each | .Once | .Verbose | .Completions | .Version => c == .Put
+        .Yes => c != .Put && c != .List
+        .All => c == .List || c == .Restore || c == .Purge
+        .Null => c == .List
+        .Rename => c == .Restore
+        .OlderThan | .MaxSize => c == .Empty
+    }
+}
+
+priv const FLAGS: [Flag; 16] = [
+    .Recursive, .Dir, .Force, .Each, .Once, .Verbose, .Config, .Completions, .Help, .Version, .Yes, .All, .Null, .Rename, .OlderThan, .MaxSize
+]
+
+priv fn command_named(word: [u8]) -> Option<Command> {
+    if word.eq(b"undo") { .Some(.Undo) }
+    else if word.eq(b"list") { .Some(.List) }
+    else if word.eq(b"restore") { .Some(.Restore) }
+    else if word.eq(b"empty") { .Some(.Empty) }
+    else if word.eq(b"purge") { .Some(.Purge) }
+    else { .None }
+}
+
+priv fn Command.usage(c: Command) -> str {
+    match c {
+        .Put => "rip [OPTIONS] [FILE]... [COMMAND]"
+        .Undo => "rip undo [OPTIONS]"
+        .List => "rip list [OPTIONS]"
+        .Restore => "rip restore [OPTIONS] [PATH]..."
+        .Empty => "rip empty [OPTIONS]"
+        .Purge => "rip purge [OPTIONS] [PATH]..."
+    }
+}
+
+/// What the operands are called, if the command takes any.
+priv fn Command.operands(c: Command) -> str {
+    match c {
+        .Put => "[FILE]..."
+        .Restore | .Purge => "[PATH]..."
+        .Undo | .List | .Empty => ""
+    }
+}
+
+priv fn bad_usage(c: Command, problem: str, tip: str = "") -> Stop {
+    let hint = if tip.is_empty() { "" } else { "  tip: $tip\n\n" }
+    .Refuse("error: $problem\n\n${hint}Usage: ${c.usage()}\n\nFor more information, try '--help'.\n")
+}
+
+priv fn bad_value(problem: str) -> Stop { .Refuse("error: $problem\n\nFor more information, try '--help'.\n") }
+
+/// Reads the words after the program's name. `empty -y` cannot be undone, so a word counts as a subcommand only
+/// if it is the first that is not an option, and no option that is meant for files comes before it.
+pub fn read_args(words: [std.bytes.Bytes]) -> Args fails { Stop } {
+    let a = Args {}
+    let has_command = starts_with_command(words)?
+    let i: u64 = 0
+    a.read(words, mut i, .Put, has_command)?
+    if a.completions is .Some(_) && a.command == .Put && (a.flags.len() > 1 || !a.operands.is_empty()) {
+        fail bad_usage(.Put, "the argument '--completions <SHELL>' cannot be used with one or more of the other specified arguments")
+    }
+    let sub = a.command
+    if sub != .Put { a.read(words, mut i, sub, false)? }
+    a
+}
+
+priv fn starts_with_command(words: [std.bytes.Bytes]) -> bool fails { Stop } {
+    let for_files = false
+    let skip = false
+    for word in words {
+        let w = word.view_of()
+        if skip { skip = false }
+        else if w.eq(b"--") { return false }
+        else if w.eq(b"--config") || w.eq(b"--completions") { skip = true }
+        else if w.starts_with(b"--config=") || w.starts_with(b"--completions=") {}
+        else if w.eq(b"-h") || w.eq(b"--help") || w.eq(b"-V") || w.eq(b"--version") {}
+        else if is_option(w) { for_files = true }
+        else if command_named(w) is .None { return false }
+        else if for_files {
+            let name = std.text.from_utf8_lossy(w)
+            fail bad_usage(.Put, "rm-style flags cannot come before the subcommand '$name'\n  to trash a file named '$name', write: rip -- $name")
+        } else { return true }
+    }
+    false
+}
+
+priv fn is_option(word: [u8]) -> bool { word.len() > 1 && word[0] == '-' }
+
+/// Reads the words of `c` from `i` on. Ends early after the name of a subcommand, if there is one.
+priv fn Args.read(mut a: Args, words: [std.bytes.Bytes], mut i: u64, c: Command, has_command: bool) fails { Stop } {
+    let given: u64 = a.flags.len()
+    // An option whose value is still to come. The words after it are read first, since what is wrong with them comes first.
+    let waiting: Option<Flag> = .None
+    let only_operands = false
+    while i < words.len() {
+        let word = words[i].view_of()
+        i += 1
+        if only_operands || !is_option(word) {
+            if waiting is .Some(f) && !only_operands {
+                a.take(f, word)?
+                waiting = .None
+                continue
+            }
+            if has_command && command_named(word) is .Some(sub) {
+                a.command = sub
+                break
+            }
+            a.add_operand(c, word)?
+            continue
+        }
+        if word.eq(b"--") {
+            only_operands = true
+            continue
+        }
+        if word[1] == '-' {
+            let end = std.bytes.find_byte(word, 2, word.len(), '=')
+            let f = flag_named(c, word[2..end]) ?? fail unknown(c, word[..end])
+            if waiting is .Some(w) { fail missing_value(w) }
+            a.add_flag(c, f, given)?
+            let s = f.spelling()
+            if s.value.is_empty() && end < word.len() {
+                fail bad_usage(c, "unexpected value '${escape(word[end + 1..])}' for '${f.shown()}' found; no more were expected")
+            }
+            a.answer(c, f)?
+            if !s.value.is_empty() { if end < word.len() { a.take(f, word[end + 1..])? } else { waiting = .Some(f) } }
+            continue
+        }
+        let k: u64 = 1
+        while k < word.len() {
+            let n = std.bytes.utf8_step(word, k) ?? 1
+            let f = flag_lettered(c, word[k]) ?? fail unknown(c, glue(b"-", word[k..k + n]))
+            if waiting is .Some(w) { fail missing_value(w) }
+            a.add_flag(c, f, given)?
+            a.answer(c, f)?
+            k += n
+        }
+    }
+    if waiting is .Some(f) { fail missing_value(f) }
+}
+
+priv fn flag_named(c: Command, name: [u8]) -> Option<Flag> {
+    if name.is_empty() { return .None }
+    for f in FLAGS { if c.takes(f) && name.eq(f.spelling().name) { return .Some(f) } }
+    .None
+}
+
+priv fn flag_lettered(c: Command, letter: u8) -> Option<Flag> {
+    let plain = if letter == 'R' { 'r' } else { letter }
+    for f in FLAGS { if c.takes(f) && plain != 0 && plain == f.spelling().letter { return .Some(f) } }
+    .None
+}
+
+/// Notes that `f` was given. The first `given` options belong to the main command, and may be given again.
+priv fn Args.add_flag(mut a: Args, c: Command, f: Flag, given: u64) fails { Stop } {
+    if a.flags.view_of()[given..].any({ g => g == f }) { fail bad_usage(c, "the argument '${f.shown()}' cannot be used multiple times") }
+    if f == .All && !a.operands.is_empty() && !c.operands().is_empty() { fail conflict(c, c.operands(), "--all") }
+    a.flags.push(f)
+}
+
+/// Stops at an option that only asks for something.
+priv fn Args.answer(a: Args, c: Command, f: Flag) fails { Stop } {
+    if f == .Help { fail .Print("${c.help()}\n") }
+    if f == .Version { fail .Print("rip $VERSION\n") }
+}
+
+priv fn Args.add_operand(mut a: Args, c: Command, word: [u8]) fails { Stop } {
+    let name = c.operands()
+    if name.is_empty() { fail bad_usage(c, "unexpected argument '${escape(word)}' found") }
+    if word.is_empty() { fail bad_value("a value is required for '$name' but none was supplied") }
+    if c != .Put && a.has(.All) { fail conflict(c, "--all", name) }
+    a.operands.push(copy_of(word))
+}
+
+priv fn conflict(c: Command, first: str, second: str) -> Stop { bad_usage(c, "the argument '$first' cannot be used with '$second'") }
+
+priv fn missing_value(f: Flag) -> Stop {
+    let choices = if f == .Completions { "\n  [possible values: bash, zsh, fish]" } else { "" }
+    bad_value("a value is required for '${f.shown()}' but none was supplied$choices")
+}
+
+priv fn unknown(c: Command, word: [u8]) -> Stop {
+    let shown = escape(word)
+    let tip = if similar(c, word) is .Some(name) { "a similar argument exists: '--$name'" }
+        else if c.operands().is_empty() { "" } else { "to pass '$shown' as a value, use '-- $shown'" }
+    bad_usage(c, "unexpected argument '$shown' found", tip)
+}
+
+/// The option that starts most like `word`, if at least half of the word is alike.
+priv fn similar(c: Command, word: [u8]) -> Option<str> {
+    let best: Option<str> = .None
+    let most: u64 = 1
+    if word.len() < 3 { return .None }
+    let typed = word[2..]
+    for f in FLAGS {
+        let name = f.spelling().name
+        let same = std.bytes.common_prefix_len(typed, name)
+        if c.takes(f) && same > most && same * 2 >= typed.len() {
+            most = same
+            best = .Some(name)
+        }
+    }
+    best
+}
+
+/// Reads the value of `f`.
+priv fn Args.take(mut a: Args, f: Flag, value: [u8]) fails { Stop } {
+    if value.is_empty() && (f == .Config || f == .Completions) { fail missing_value(f) }
+    let wrong = "invalid value '${escape(value)}' for '${f.shown()}'"
+    match f {
+        .Config => a.config = .Some(copy_of(value))
+        .Completions => {
+            a.completions = if value.eq(b"bash") { .Some(.Bash) } else if value.eq(b"zsh") { .Some(.Zsh) } else if value.eq(b"fish") { .Some(.Fish) }
+                else { fail bad_value("$wrong\n  [possible values: bash, zsh, fish]") }
+        }
+        .OlderThan => a.older_than = .Some(read_age(value) catch { e => fail bad_value("$wrong: $e") })
+        .MaxSize => a.max_size = .Some(parse_size(value) catch { e => fail bad_value("$wrong: $e") })
+        _ => ()
+    }
+}
+
+pub const VERSION: str = "1.0.1"

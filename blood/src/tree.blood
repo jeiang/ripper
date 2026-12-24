@@ -1,0 +1,379 @@
+/// Whole trees: what is in one, whether a copy holds it, and how to delete it. Nothing here follows a link or
+/// enters another mount. A level that is open takes a descriptor, and no room on the stack.
+namespace rip
+
+/// What a walk saw at one path.
+@derive(Copy)
+priv struct Node {
+    name: NameAt
+    is_dir: bool = false
+    /// Whether the copy holds it, just as the walk saw it.
+    copied: bool = false
+    file: FileId = FileId { dev: 0, ino: 0 }
+    size: u64 = 0
+    mtime: Stamp = Stamp { sec: 0, nsec: 0 }
+    /// What a directory holds: `count` nodes from `first`, sorted by name.
+    first: u64 = 0
+    count: u64 = 0
+}
+
+/// What a walk saw in a tree that is deleted once it is copied. An entry is known by its path: a file that another
+/// program moves within the tree keeps its inode, size and time, but the copy may lack it.
+pub struct Tree { names: Names, nodes: Vec<Node> }
+
+pub fn Tree.empty() -> Tree { Tree { names: Names.new(), nodes: [] } }
+
+/// Finds `name` in the directory at `dir`.
+priv fn Tree.child(t: Tree, dir: u64, name: [u8]) -> Option<u64> {
+    let (low, high) = (t.nodes[dir].first, t.nodes[dir].first + t.nodes[dir].count)
+    while low < high {
+        let mid = (low + high) / 2
+        match std.bytes.cmp(t.names.view(t.nodes[mid].name), name) {
+            .Less => low = mid + 1
+            .Equal => return .Some(mid)
+            .Greater => high = mid
+        }
+    }
+    .None
+}
+
+/// Whether `m` has the kind of node `i`, and the size and time too if it is not a directory. Those of a directory
+/// change with its entries. The time is not the ctime, which changes when another link of a file goes.
+priv fn Tree.looks_like(t: Tree, i: u64, m: Meta) -> bool {
+    let n = t.nodes[i]
+    n.is_dir == m.is_dir() && (n.is_dir || (n.size == m.size && n.mtime == m.mtime))
+}
+
+/// Whether `m`, now at the path of node `i`, may be deleted: it is what the walk saw, and the copy holds it.
+priv fn Tree.allows(t: Tree, i: u64, m: Meta) -> bool { t.nodes[i].copied && t.nodes[i].file == m.file && t.looks_like(i, m) }
+
+/// A directory that is open, and what is left to do in it: the names from `first` on.
+priv linear struct Level {
+    dir: std.os.Fd
+    name: NameAt
+    node: u64
+    first: u64
+    /// How long the text of all names, and the path, were before this level.
+    text: u64
+    path: u64
+    /// Whether only the owner of an entry may delete it, and this user does not own the directory.
+    guarded: bool = false
+}
+
+/// Closes what is left, which is nothing after a walk that ran to its end.
+priv fn close_levels(move levels: Vec<Level>) needs { Os } {
+    levels.drain_with { move l =>
+        let Level { dir, .. } = move l
+        Os.close(move dir)
+    }
+}
+
+pub struct Walk {
+    /// Bytes in files. A file with several links counts once.
+    size: u64 = 0
+    /// The first reason why `cp` or `rm` would fail on part of it.
+    problem: Option<str> = .None
+    tree: Tree
+}
+
+/// Why a tree is walked.
+@derive(Copy)
+pub enum Purpose {
+    /// For its size.
+    Measure
+    /// To copy it and then delete it, as this user. Keeps what it saw, and looks for what would fail half way.
+    Move { uid: u32 }
+}
+
+pub fn walk(dir: At, name: [u8], purpose: Purpose) -> Walk needs { Os } fails { Fault } {
+    let top = Os.stat(dir, name)?
+    let w = Walk { tree: Tree.empty() }
+    if purpose is .Move { uid } { w.check_top(dir, name, top, uid) }
+    let linked: Set<FileId> = Set.new()
+    let path = copy_of(name)
+    let levels: Vec<Level> = Vec.new_linear<Level>()
+    let root = w.tree.names.add(name, 0)
+    if purpose is .Move { .. } { w.tree.nodes.push(Node { name: root }) }
+    if w.enter(dir, root, 0, top, top.mnt, purpose, path, 0, mut linked) is .Some(l) { levels.push_linear(move l) }
+    while !levels.is_empty_linear() {
+        let last = levels.len_linear() - 1
+        let left = w.tree.names.all.len()
+        if left == levels[last].first {
+            if levels.try_pop() is .Some(Level { dir: done, first, text, path: above, .. }) {
+                Os.close(move done)
+                if purpose is .Measure { w.tree.names.cut(first, text) }
+                path.truncate(above)
+            }
+            continue
+        }
+        let entry = w.tree.names.all[left - 1]
+        w.tree.names.all.truncate(left - 1)
+        let i = if purpose is .Move { .. } { w.tree.nodes[levels[last].node].first + left - 1 - levels[last].first } else { 0 }
+        let above = path.len()
+        path.push_byte('/')
+        path.push_bytes(w.tree.names.view(entry))
+        let here = at(levels[last].dir)
+        match (try Os.stat(here, w.tree.names.view(entry))) {
+            .Ok(m) => {
+                if purpose is .Move { uid } { w.check_entry(here, entry, m, uid, levels[last].guarded, path) }
+                if w.enter(here, entry, i, m, top.mnt, purpose, path, above, mut linked) is .Some(l) {
+                    levels.push_linear(move l)
+                    continue
+                }
+            }
+            .Err(e) => if !e.is(std.os.ENOENT) { w.note("${escape(path)}: $e") }
+        }
+        path.truncate(above)
+    }
+    close_levels(move levels)
+    w
+}
+
+priv fn Walk.note(mut w: Walk, problem: str) { if w.problem is .None { w.problem = .Some(problem.clone()) } }
+
+/// Counts `m`, which is at `path`, and opens it if it is a directory.
+priv fn Walk.enter(mut w: Walk, dir: At, entry: NameAt, i: u64, m: Meta, mnt: u64, purpose: Purpose, path: std.bytes.Bytes, above: u64, mut linked: Set<FileId>) -> Option<Level> needs { Os } {
+    let node = Node { name: entry, is_dir: m.is_dir(), file: m.file, size: m.size, mtime: m.mtime }
+    if purpose is .Move { .. } { w.tree.nodes[i] = node }
+    if !node.is_dir {
+        if m.links < 2 || linked.insert(m.file) { w.size += m.size }
+        return .None
+    }
+    if m.mnt != mnt {
+        w.note("${escape(path)} is on another mount")
+        return .None
+    }
+    let fd = Os.open(dir, w.tree.names.view(entry), .Dir) catch { e => {
+        w.note("${escape(path)}: $e")
+        return .None
+    } }
+    let (first, text) = (w.tree.names.all.len(), w.tree.names.text.len())
+    let failed: Option<str> = if !((try Os.stat_open(at(fd))) is .Ok(now) && now.is_same(m)) { .Some(" changed during the walk") }
+        else if (try w.tree.names.read(at(fd))) is .Err(e) { .Some(": $e") } else { .None }
+    if failed is .Some(why) {
+        w.note("${escape(path)}$why")
+        w.tree.names.cut(first, text)
+        Os.close(move fd)
+        return .None
+    }
+    let guarded = false
+    if purpose is .Move { uid } {
+        if (try Os.access(at(fd), b".", 7)) is .Err(_) { w.note("${escape(path)} is not readable, writable and searchable") }
+        guarded = m.is_sticky() && m.uid != uid
+        w.tree.names.sort(first)
+        w.tree.nodes[i].first = w.tree.nodes.len()
+        w.tree.nodes[i].count = w.tree.names.all.len() - first
+        for k in first..w.tree.names.all.len() { w.tree.nodes.push(Node { name: w.tree.names.all[k] }) }
+    }
+    .Some(Level { dir: move fd, name: entry, node: i, first, text, path: above, guarded })
+}
+
+/// Deleting `name` itself takes permission on its directory, and copying it takes permission to read it.
+priv fn Walk.check_top(mut w: Walk, dir: At, name: [u8], m: Meta, uid: u32) needs { Os } {
+    if (try Os.access(dir, b".", 3)) is .Err(e) { w.note(if e.is(std.os.EROFS) { "its filesystem is read-only" } else { "its parent directory: $e" }) }
+    if (try Os.stat(dir, b".")) is .Ok(up) {
+        // `access` misses append-only, which stops only the deletion.
+        if up.is_locked() { w.note("its parent directory is immutable or append-only") }
+        if up.is_sticky() && up.uid != uid && m.uid != uid { w.note("${escape(name)} is in a sticky directory it does not own") }
+    }
+    if m.is_locked() { w.note("${escape(name)} is immutable") }
+    if m.is_file() && (try Os.access(dir, name, 4)) is .Err(_) { w.note("${escape(name)} is not readable") }
+}
+
+priv fn Walk.check_entry(mut w: Walk, dir: At, entry: NameAt, m: Meta, uid: u32, guarded: bool, path: std.bytes.Bytes) needs { Os } {
+    if m.is_locked() { w.note("${escape(path)} is immutable") }
+    if guarded && m.uid != uid { w.note("${escape(path)} is in a sticky directory it does not own") }
+    if m.is_file() && (try Os.access(dir, w.tree.names.view(entry), 4)) is .Err(_) { w.note("${escape(path)} is not readable") }
+}
+
+/// Walks `dir/name`, a copy of this tree, and marks what it holds as the walk saw it. Until then nothing may be deleted.
+pub fn Tree.verify(mut t: Tree, dir: At, name: [u8]) needs { Os } fails { Fault } {
+    let top = Os.stat(dir, name)?
+    let names = Names.new()
+    let levels: Vec<Level> = Vec.new_linear<Level>()
+    let root = names.add(name, 0)
+    if t.mark(dir, root, 0, top, top.mnt, mut names) is .Some(l) { levels.push_linear(move l) }
+    while !levels.is_empty_linear() {
+        let last = levels.len_linear() - 1
+        let left = names.all.len()
+        if left == levels[last].first {
+            if levels.try_pop() is .Some(Level { dir: done, first, text, .. }) {
+                Os.close(move done)
+                names.cut(first, text)
+            }
+            continue
+        }
+        let entry = names.all[left - 1]
+        names.all.truncate(left - 1)
+        let here = at(levels[last].dir)
+        let .Some(i) = t.child(levels[last].node, names.view(entry)) else { continue }
+        let m = Os.stat(here, names.view(entry)) catch { _ => continue }
+        if t.mark(here, entry, i, m, top.mnt, mut names) is .Some(l) { levels.push_linear(move l) }
+    }
+    close_levels(move levels)
+}
+
+/// Marks node `i` if the copy of it, `m`, looks like it, and opens the copy if both are directories.
+priv fn Tree.mark(mut t: Tree, dir: At, entry: NameAt, i: u64, m: Meta, mnt: u64, mut names: Names) -> Option<Level> needs { Os } {
+    if !t.looks_like(i, m) { return .None }
+    t.nodes[i].copied = true
+    if !m.is_dir() || m.mnt != mnt { return .None }
+    let fd = Os.open(dir, names.view(entry), .Dir) catch { _ => return .None }
+    let (first, text) = (names.all.len(), names.text.len())
+    if (try names.read(at(fd))) is .Err(_) {
+        names.cut(first, text)
+        Os.close(move fd)
+        return .None
+    }
+    .Some(Level { dir: move fd, name: entry, node: i, first, text, path: 0 })
+}
+
+/// What a deletion did.
+pub struct Removal {
+    any: bool = false
+    /// What is still there, and why.
+    kept: Vec<Kept> = []
+}
+
+pub struct Kept { path: std.bytes.Bytes, why: str }
+
+/// Deletes `dir/name`, which is rip's own: a staging box, or an entry on its way out. Everything goes, and a
+/// directory of this user gets the permissions that takes.
+pub fn discard(dir: At, name: [u8], mnt: u64) -> Removal needs { Os } { remove(dir, name, mnt, Tree.empty(), true) }
+
+/// Deletes from `dir/name`, which was copied, what `tree` allows.
+pub fn remove_copied(dir: At, name: [u8], mnt: u64, tree: Tree) -> Removal needs { Os } { remove(dir, name, mnt, tree, false) }
+
+/// Carries on after a failure, and reports what it kept.
+priv fn remove(dir: At, name: [u8], mnt: u64, tree: Tree, own: bool) -> Removal needs { Os } {
+    let r = Remover { names: Names.new(), path: copy_of(name), mnt, own, uid: Os.uid(), out: Removal {} }
+    let levels: Vec<Level> = Vec.new_linear<Level>()
+    let root = r.names.add(name, 0)
+    if r.enter(dir, root, .Some(0), tree, 0) is .Some(l) { levels.push_linear(move l) }
+    while !levels.is_empty_linear() {
+        let last = levels.len_linear() - 1
+        let left = r.names.all.len()
+        if left == levels[last].first {
+            if levels.try_pop() is .Some(Level { dir: done, name: its, first, text, path: above, .. }) {
+                Os.close(move done)
+                let up = if last == 0 { dir } else { at(levels[last - 1].dir) }
+                // Fails if something in it was kept, or is new.
+                r.done(try Os.rmdir(up, r.names.view(its)))
+                r.names.cut(first, text)
+                r.path.truncate(above)
+            }
+            continue
+        }
+        let entry = r.names.all[left - 1]
+        r.names.all.truncate(left - 1)
+        let above = r.path.len()
+        r.path.push_byte('/')
+        r.path.push_bytes(r.names.view(entry))
+        let i: Option<u64> = if own { .None } else { tree.child(levels[last].node, r.names.view(entry)) }
+        if r.enter(at(levels[last].dir), entry, i, tree, above) is .Some(l) { levels.push_linear(move l) } else { r.path.truncate(above) }
+    }
+    close_levels(move levels)
+    let Remover { out, .. } = move r
+    out
+}
+
+priv struct Remover { names: Names, path: std.bytes.Bytes, mnt: u64, own: bool, uid: u32, out: Removal }
+
+priv fn Remover.keep(mut r: Remover, why: str) { r.out.kept.push(Kept { path: r.path.clone(), why: why.clone() }) }
+
+/// Notes how the deletion at `path` went. Something that is already gone is fine.
+priv fn Remover.done(mut r: Remover, result: Result<(), Fault>) {
+    match result {
+        .Ok(_) => r.out.any = true
+        .Err(e) => if !e.is(std.os.ENOENT) { r.keep("$e") }
+    }
+}
+
+/// Deletes the entry at `path`, or opens it if it is a directory.
+priv fn Remover.enter(mut r: Remover, dir: At, entry: NameAt, i: Option<u64>, tree: Tree, above: u64) -> Option<Level> needs { Os } {
+    // In rip's own trees nothing needs a look before it goes, except directories and what may be one.
+    if r.own && entry.kind != 0 && entry.kind != 4 {
+        let gone = try Os.unlink(dir, r.names.view(entry))
+        if !(gone is .Err(e) && e.is(std.os.EISDIR)) {
+            r.done(gone)
+            return .None
+        }
+    }
+    let m = Os.stat(dir, r.names.view(entry)) catch { e => {
+        if !e.is(std.os.ENOENT) { r.keep("$e") }
+        return .None
+    } }
+    let allowed = r.own || (i is .Some(node) && tree.allows(node, m))
+    if !m.is_dir() {
+        if allowed { r.done(try Os.unlink(dir, r.names.view(entry))) } else { r.keep("changed or new since it was copied") }
+        return .None
+    }
+    if m.mnt != r.mnt {
+        r.keep("a mount point; not crossing it")
+        return .None
+    }
+    if !allowed {
+        r.keep("new since it was copied")
+        return .None
+    }
+    let fd = open_to_empty(dir, r.names.view(entry), m, r.own && m.uid == r.uid) catch { e => {
+        r.keep("$e")
+        return .None
+    } }
+    let (first, text) = (r.names.all.len(), r.names.text.len())
+    let failed: Option<str> = if !((try Os.stat_open(at(fd))) is .Ok(now) && now.is_same(m)) { .Some("changed during deletion") }
+        else if (try r.names.read(at(fd))) is .Err(e) { .Some("$e") } else { .None }
+    if failed is .Some(why) {
+        r.keep(why)
+        r.names.cut(first, text)
+        Os.close(move fd)
+        return .None
+    }
+    .Some(Level { dir: move fd, name: entry, node: i ?? 0, first, text, path: above })
+}
+
+/// Opens the directory `name`, which is `m`. If `repair`, first gives its owner the permissions to empty it, which
+/// read-only trees such as Go's module cache lack.
+priv fn open_to_empty(dir: At, name: [u8], m: Meta, repair: bool) -> std.os.Fd needs { Os } fails { Fault } {
+    // Where it cannot be changed, opening it says whether that matters.
+    if repair && m.mode & 0o700 != 0o700 { let _ = try add_mode(dir, name, m, 0o700) }
+    Os.open(dir, name, .Dir)?
+}
+
+/// Adds `bits` to the mode of the directory `name`, if it is still `m`. Goes through a descriptor that takes no
+/// permission to open, and through `/proc`, since `fchmod` refuses such a descriptor.
+pub fn add_mode(dir: At, name: [u8], m: Meta, bits: u32) needs { Os } fails { Fault } {
+    let fd = Os.open(dir, name, .PinDir)?
+    defer Os.close(move fd)
+    if Os.stat_open(at(fd))?.file != m.file { fail .Why("changed before it could be made writable") }
+    Os.chmod(fd_link(at(fd)), (m.mode | bits) & 0o7777)?
+}
+
+/// A fresh directory that holds a copy until all of it is there.
+pub linear struct StagingBox { name: std.bytes.Bytes, dir: std.os.Fd }
+
+/// Makes `prefix.PID.N` in `dir`.
+pub fn make_box(dir: At, prefix: str) -> StagingBox needs { Os } fails { Fault } {
+    let pid = Os.pid()
+    for n in 0..1_000_000u64 {
+        let name = bytes_of("$prefix.$pid.$n")
+        try { Os.mkdir(dir, name, 0o700)? } catch { e => if e.is(std.os.EEXIST) { continue } else { fail e } }
+        let fd = Os.open(dir, name, .Dir)?
+        return StagingBox { name: move name, dir: move fd }
+    }
+    fail .Why("could not create a staging directory")
+}
+
+/// Deletes the box, once what it held has moved out of it.
+pub fn StagingBox.finish(move b: StagingBox, dir: At) needs { Os } {
+    let StagingBox { name, dir: fd } = move b
+    Os.close(move fd)
+    let _ = try Os.rmdir(dir, name)
+}
+
+/// Deletes the box and what it holds.
+pub fn StagingBox.abandon(move b: StagingBox, dir: At, mnt: u64) needs { Os } {
+    let StagingBox { name, dir: fd } = move b
+    Os.close(move fd)
+    let _ = discard(dir, name, mnt)
+}

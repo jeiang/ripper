@@ -1,0 +1,380 @@
+/// The kernel as rip uses it: names looked up in open directories, and what `statx` says of them.
+namespace rip
+
+/// Why something failed: what the kernel said, or rip's own reason.
+@derive(Eq)
+pub enum Fault { Os(i32), Why(str) }
+
+impl std.Show for Fault {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Os(code) => s.push("${(std.os.Errno { code }).message()} (os error $code)")
+            .Why(why) => s.push(why)
+        }
+    }
+}
+
+pub fn Fault.is(f: Fault, code: i32) -> bool { f is .Os(c) && c == code }
+
+/// What a name is looked up in: the working directory, or an open one, which it cannot outlive.
+@derive(Copy)
+pub enum At { Cwd, In(std.os.BorrowedFd) }
+
+pub fn at(fd: view std.os.Fd) -> At from { fd } { .In(fd.borrow()) }
+
+priv fn At.raw(a: At) -> i32 {
+    match a {
+        .Cwd => std.os.AT_FDCWD
+        .In(fd) => fd.raw_fd()
+    }
+}
+
+/// Which file something is. On btrfs `dev` differs between subvolumes.
+@derive(Copy, Eq, Hash)
+pub struct FileId { dev: u64, ino: u64 }
+
+@derive(Copy, Eq)
+pub struct Stamp { sec: i64, nsec: u32 }
+
+@derive(Copy)
+pub struct Meta {
+    file: FileId
+    /// The id that mountinfo gives the mount it was reached through.
+    mnt: u64
+    mode: u32
+    uid: u32
+    links: u32
+    size: u64
+    mtime: Stamp
+    ctime: Stamp
+    /// `stx_attributes`, without those that the filesystem does not report.
+    flags: u64
+}
+
+pub fn Meta.is_dir(m: Meta) -> bool { m.mode & 0o170000 == 0o040000 }
+pub fn Meta.is_link(m: Meta) -> bool { m.mode & 0o170000 == 0o120000 }
+pub fn Meta.is_file(m: Meta) -> bool { m.mode & 0o170000 == 0o100000 }
+pub fn Meta.is_sticky(m: Meta) -> bool { m.mode & 0o1000 != 0 }
+pub fn Meta.is_mount_root(m: Meta) -> bool { m.flags & 0x2000 != 0 }
+/// Whether `chattr +i` or `+a` protects it.
+pub fn Meta.is_locked(m: Meta) -> bool { m.flags & 0x30 != 0 }
+/// Whether `m` is still what `was` described, reached through the same mount.
+pub fn Meta.is_same(m: Meta, was: Meta) -> bool { m.file == was.file && m.mnt == was.mnt }
+
+/// How to open a name.
+@derive(Copy)
+pub enum How {
+    /// To list a directory. Refuses a link to one.
+    Dir
+    /// To look names up in a directory. Follows links, as `rm` does for the directory of its operand.
+    Pin
+    /// Like `Pin`, but refuses a link. Works without any permission on the directory.
+    PinDir
+    /// To read a file, wherever links lead to.
+    File
+    /// To read a `.trashinfo`. Refuses a link, and does not wait for the writer of a FIFO.
+    Note
+    /// To write a `.trashinfo` that does not exist yet.
+    NewNote
+}
+
+/// How a child process ended, and what it wrote to the stream that was captured.
+pub struct Ran { code: Option<u8>, how: str, said: std.bytes.Bytes }
+
+/// What rip asks of the kernel. A test can wrap this to fail or stop at any call.
+pub service Os default Os.Live {
+    /// What `name` is. Does not follow a link.
+    fn stat(dir: At, name: [u8]) -> Meta fails { Fault };
+    /// What `path` leads to.
+    fn follow(path: [u8]) -> Meta fails { Fault };
+    /// What `fd` is open on.
+    fn stat_open(fd: At) -> Meta fails { Fault };
+    fn open(dir: At, name: [u8], how: How) -> std.os.Fd fails { Fault };
+    /// Opens a directory with links followed, and if `beneath` refuses any way out of `dir`.
+    fn open_below(dir: At, name: [u8], beneath: bool) -> std.os.Fd fails { Fault };
+    fn close(move fd: std.os.Fd);
+    /// Reads once, onto the end of `into`: at most `max` bytes.
+    fn read(fd: At, mut into: std.bytes.Bytes, max: u64) -> u64 fails { Fault };
+    fn write(fd: At, bytes: [u8]) fails { Fault };
+    /// Fills `into` with the next `linux_dirent64` records, and answers how many bytes they take.
+    fn list(dir: At, mut into: [u8]) -> u64 fails { Fault };
+    fn mkdir(dir: At, name: [u8], mode: u32) fails { Fault };
+    fn unlink(dir: At, name: [u8]) fails { Fault };
+    fn rmdir(dir: At, name: [u8]) fails { Fault };
+    /// Renames with `renameat2`; if `fresh`, only to a name that is free.
+    fn rename(from: At, name: [u8], to: At, new: [u8], fresh: bool) fails { Fault };
+    /// Fails unless this user may do `mode`, of `R_OK` 4, `W_OK` 2 and `X_OK` 1.
+    fn access(dir: At, name: [u8], mode: i32) fails { Fault };
+    fn chmod(path: [u8], mode: u32) fails { Fault };
+    fn flock(fd: At, operation: i32) fails { Fault };
+    /// Waits until everything written to the filesystem of `fd` is on disk.
+    fn syncfs(fd: At) fails { Fault };
+    fn read_link(path: [u8]) -> std.bytes.Bytes fails { Fault };
+    fn cwd() -> std.bytes.Bytes fails { Fault };
+    fn uid() -> u32;
+    fn pid() -> i32;
+    /// Raises the limit on open files as far as allowed: a deep tree needs one for each level.
+    fn raise_files();
+    /// Copies a tree with GNU `cp -a`. Both names are looked up through the open directories, so a
+    /// path that changes meanwhile does not matter.
+    fn copy(from: At, name: [u8], to: At, new: [u8]) fails { Fault };
+    /// Runs `argv` on the terminal with `input`, and captures its output.
+    fn pick(argv: Vec<std.bytes.Bytes>, input: [u8]) -> Ran fails { Fault };
+}
+
+/// `open_how` of `openat2`.
+@derive(Copy)
+@repr(C)
+priv struct OpenHow { flags: u64, mode: u64, resolve: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct Limits { soft: u64, hard: u64 }
+
+/// C calls that `std` has no form for, or none that takes bytes.
+pub shareable extern service Kernel {
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    fn close(fd: i32) -> i32 = "close";
+    fn faccessat(dir: i32, @ptr name: [u8], mode: i32, flags: i32) -> i32 fails { std.os.Errno } = "faccessat";
+    fn flock(fd: i32, operation: i32) -> i32 fails { std.os.Errno } = "flock";
+    fn getcwd(mut into: [u8]) -> u64 = "getcwd";
+    fn getpid() -> i32 = "getpid";
+    fn getrlimit(what: i32, mut limits: Limits) -> i32 = "getrlimit";
+    fn getuid() -> u32 = "getuid";
+    fn mkdirat(dir: i32, @ptr name: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdirat";
+    fn openat(dir: i32, @ptr name: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
+    fn openat2(nr: i64, ...dir: i64, @ptr name: [u8], mut how: OpenHow, size: u64) -> i64 fails { std.os.Errno } = "syscall";
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn readlink(@ptr path: [u8], mut into: [u8]) -> i64 fails { std.os.Errno } = "readlink";
+    fn renameat2(from: i32, @ptr name: [u8], to: i32, @ptr new: [u8], flags: u32) -> i32 fails { std.os.Errno } = "renameat2";
+    fn setrlimit(what: i32, limits: Limits) -> i32 = "setrlimit";
+    fn signal(signal: i32, handler: u64) -> u64 = "signal";
+    fn statx(dir: i32, @ptr name: [u8], flags: i32, mask: u32, mut out: std.os.StatxBuf) -> i32 fails { std.os.Errno } = "statx";
+    fn syncfs(fd: i32) -> i32 fails { std.os.Errno } = "syncfs";
+    fn unlinkat(dir: i32, @ptr name: [u8], flags: i32) -> i32 fails { std.os.Errno } = "unlinkat";
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write";
+}
+
+/// `STATX_BASIC_STATS | STATX_MNT_ID`.
+priv const STATX_WANTED: u32 = 0x17ff
+priv const AT_EMPTY_PATH: i32 = 0x1000
+priv const O_PATH: i32 = 0x200000
+priv const RLIMIT_NOFILE: i32 = 7
+/// `openat2` has the same number on every architecture.
+priv const NR_OPENAT2: i64 = 437
+/// `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`.
+priv const RESOLVE_INSIDE: u64 = 0xa
+priv const PATH_MAX: u64 = 4096
+
+/// A name as C reads it, followed by a NUL.
+priv struct CName { short: [u8; 256], long: std.bytes.Bytes, len: u64 }
+
+/// Refuses a name that holds a NUL, which would reach the kernel cut short.
+priv fn c_name(name: [u8]) -> CName fails { Fault } {
+    let len = name.len()
+    if std.bytes.find_byte(name, 0, len, 0) < len { fail .Os(std.os.EINVAL) }
+    let c = CName { short: [0; 256], long: std.bytes.Bytes.new(), len }
+    if len < 256 { let _ = std.slice.copy_bytes(mut c.short[0..len], name) } else {
+        c.long.reserve(len + 1)
+        c.long.push_bytes(name)
+        c.long.push_byte(0)
+    }
+    c
+}
+
+priv fn CName.view(c: CName) -> [u8] from { c } { if c.len < 256 { c.short[..c.len + 1] } else { c.long.view_of() } }
+
+/// What a C call answered, or why it failed.
+priv fn done<T>(move answer: Result<T, std.os.Errno>) -> T fails { Fault } {
+    match move answer {
+        .Ok(n) => n
+        .Err(e) => fail .Os(e.code)
+    }
+}
+
+priv fn statx(dir: i32, name: [u8], flags: i32) -> Meta needs { Kernel } fails { Fault } {
+    let x = std.os.zero_statx()
+    let _ = done(try Kernel.statx(dir, c_name(name)?.view(), flags, STATX_WANTED, mut x))?
+    Meta {
+        file: FileId { dev: (x.dev_major.to_u64() << 32) | x.dev_minor.to_u64(), ino: x.ino }
+        // stx_mnt_id follows stx_dev_minor.
+        mnt: x.spare[0]
+        mode: x.mode.to_u32(), uid: x.uid, links: x.nlink, size: x.size
+        mtime: Stamp { sec: x.mtime_sec, nsec: x.mtime_nsec }
+        ctime: Stamp { sec: x.ctime_sec, nsec: x.ctime_nsec }
+        flags: x.attributes & x.attributes_mask
+    }
+}
+
+priv fn flags_of(how: How) -> i32 {
+    let dir = std.os.o_directory()
+    let no_links = std.os.o_nofollow()
+    std.os.O_CLOEXEC | match how {
+        .Dir => dir | no_links
+        .Pin => O_PATH | dir
+        .PinDir => O_PATH | dir | no_links
+        .File => 0
+        .Note => no_links | std.os.O_NONBLOCK
+        .NewNote => std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | no_links
+    }
+}
+
+pub layer Os.Live: Os needs { Kernel, Child, std.os.FdAtSys, std.sys.Env, std.Unsafe } {
+    fn stat(dir: At, name: [u8]) -> Meta fails { Fault } { statx(dir.raw(), name, std.os.AT_SYMLINK_NOFOLLOW)? }
+    fn follow(path: [u8]) -> Meta fails { Fault } { statx(std.os.AT_FDCWD, path, 0)? }
+    fn stat_open(fd: At) -> Meta fails { Fault } { statx(fd.raw(), b"", AT_EMPTY_PATH)? }
+    fn open(dir: At, name: [u8], how: How) -> std.os.Fd fails { Fault } {
+        std.os.from_raw(done(try Kernel.openat(dir.raw(), c_name(name)?.view(), flags_of(how), 0o600))?)
+    }
+    fn open_below(dir: At, name: [u8], beneath: bool) -> std.os.Fd fails { Fault } {
+        let how = OpenHow { flags: (std.os.O_CLOEXEC | std.os.o_directory()).to_u64(), mode: 0, resolve: if beneath { RESOLVE_INSIDE } else { 0 } }
+        std.os.from_raw(done(try Kernel.openat2(NR_OPENAT2, dir.raw().to_i64(), c_name(name)?.view(), mut how, 24))?.to_i32())
+    }
+    fn close(move fd: std.os.Fd) { let _ = Kernel.close(std.os.into_raw(move fd)) }
+    fn read(fd: At, mut into: std.bytes.Bytes, max: u64) -> u64 fails { Fault } {
+        let had = into.len()
+        into.resize(had + max, 0)
+        let got = try Kernel.read(fd.raw(), mut into.slice_mut(had, had + max))
+        into.truncate(had + (if got is .Ok(n) { n.to_u64() } else { 0 }))
+        done(got)?.to_u64()
+    }
+    fn write(fd: At, bytes: [u8]) fails { Fault } {
+        let sent: u64 = 0
+        while sent < bytes.len() {
+            sent += done(try Kernel.write(fd.raw(), bytes[sent..]))?.to_u64()
+        }
+    }
+    fn list(dir: At, mut into: [u8]) -> u64 fails { Fault } {
+        done(try std.os.getdents64(dir.raw(), mut into))?.to_u64()
+    }
+    fn mkdir(dir: At, name: [u8], mode: u32) fails { Fault } {
+        let _ = done(try Kernel.mkdirat(dir.raw(), c_name(name)?.view(), mode))?
+    }
+    fn unlink(dir: At, name: [u8]) fails { Fault } {
+        let _ = done(try Kernel.unlinkat(dir.raw(), c_name(name)?.view(), 0))?
+    }
+    fn rmdir(dir: At, name: [u8]) fails { Fault } {
+        let _ = done(try Kernel.unlinkat(dir.raw(), c_name(name)?.view(), std.os.AT_REMOVEDIR))?
+    }
+    fn rename(from: At, name: [u8], to: At, new: [u8], fresh: bool) fails { Fault } {
+        let flags = if fresh { std.os.RENAME_NOREPLACE } else { 0 }
+        let _ = done(try Kernel.renameat2(from.raw(), c_name(name)?.view(), to.raw(), c_name(new)?.view(), flags))?
+    }
+    fn access(dir: At, name: [u8], mode: i32) fails { Fault } {
+        let _ = done(try Kernel.faccessat(dir.raw(), c_name(name)?.view(), mode, std.os.AT_EACCESS))?
+    }
+    fn chmod(path: [u8], mode: u32) fails { Fault } {
+        let _ = done(try Kernel.chmod(c_name(path)?.view(), mode))?
+    }
+    fn flock(fd: At, operation: i32) fails { Fault } {
+        let _ = done(try Kernel.flock(fd.raw(), operation))?
+    }
+    fn syncfs(fd: At) fails { Fault } {
+        let _ = done(try Kernel.syncfs(fd.raw()))?
+    }
+    fn read_link(path: [u8]) -> std.bytes.Bytes fails { Fault } {
+        let out = std.bytes.Bytes.zeroed(PATH_MAX)
+        let n = done(try Kernel.readlink(c_name(path)?.view(), mut out.slice_mut(0, PATH_MAX)))?
+        out.truncate(n.to_u64())
+        out
+    }
+    fn cwd() -> std.bytes.Bytes fails { Fault } {
+        let out = std.bytes.Bytes.zeroed(PATH_MAX)
+        if Kernel.getcwd(mut out.slice_mut(0, PATH_MAX)) == 0 { fail .Os(std.os.ENOENT) }
+        out.truncate(std.bytes.find_byte(out, 0, PATH_MAX, 0))
+        out
+    }
+    fn uid() -> u32 { Kernel.getuid() }
+    fn pid() -> i32 { Kernel.getpid() }
+    fn raise_files() {
+        let limits = Limits { soft: 0, hard: 0 }
+        if Kernel.getrlimit(RLIMIT_NOFILE, mut limits) == 0 && limits.soft < limits.hard {
+            let _ = Kernel.setrlimit(RLIMIT_NOFILE, Limits { soft: limits.hard, hard: limits.hard })
+        }
+    }
+    fn copy(from: At, name: [u8], to: At, new: [u8]) fails { Fault } { copy_with_cp(from.raw(), name, to.raw(), new)? }
+    fn pick(argv: Vec<std.bytes.Bytes>, input: [u8]) -> Ran fails { Fault } { run_picker(argv, input)? }
+}
+
+/// A path that leads to what `fd` is open on, wherever that is now.
+pub fn fd_link(fd: At) -> str { "/proc/self/fd/${fd.raw()}" }
+
+/// Where the directory `path` is, with every link followed.
+pub fn resolve(path: [u8]) -> std.bytes.Bytes needs { Os } fails { Fault } {
+    let fd = Os.open(.Cwd, path, .Pin)?
+    defer Os.close(move fd)
+    Os.read_link(fd_link(at(fd)))?
+}
+
+pub fn read_file(path: [u8]) -> std.bytes.Bytes needs { Os } fails { Fault } {
+    let fd = Os.open(.Cwd, path, .File)?
+    defer Os.close(move fd)
+    let out = std.bytes.Bytes.new()
+    while Os.read(at(fd), mut out, 16384)? > 0 {}
+    out
+}
+
+/// The names in directories that are being walked: those of the innermost one last, so that leaving it cuts them off.
+pub struct Names {
+    text: std.bytes.Bytes
+    all: Vec<NameAt>
+    records: std.bytes.Bytes
+}
+
+@derive(Copy)
+pub struct NameAt {
+    from: u64
+    len: u16
+    /// `d_type`: 4 is a directory, and 0 a filesystem that does not say.
+    kind: u8
+}
+
+/// As many bytes of records as one call asks for.
+priv const RECORDS: u64 = 32768
+
+pub fn Names.new() -> Names { Names { text: std.bytes.Bytes.new(), all: [], records: std.bytes.Bytes.new() } }
+
+pub fn Names.view(n: Names, name: NameAt) -> [u8] from { n } { n.text.view_range(name.from, name.from + name.len.to_u64()) }
+
+/// Forgets the names from `first` on, whose text starts at `text`.
+pub fn Names.cut(mut n: Names, first: u64, text: u64) {
+    n.all.truncate(first)
+    n.text.truncate(text)
+}
+
+pub fn Names.add(mut n: Names, name: [u8], kind: u8) -> NameAt {
+    let out = NameAt { from: n.text.len(), len: name.len().to_u16(), kind }
+    n.text.push_bytes(name)
+    out
+}
+
+/// Sorts the names from `first` on.
+pub fn Names.sort(mut n: Names, first: u64) {
+    // Out of `n` for now, since the order depends on another part of it.
+    let all = std.mem.take(mut n.all)
+    let part = all.slice_mut(first, all.len())
+    part.sort_unstable_by { a, b => std.bytes.cmp(n.view(a), n.view(b)) }
+    n.all = move all
+}
+
+/// Adds every name in `dir`, except `.` and `..`.
+pub fn Names.read(mut n: Names, dir: At) needs { Os } fails { Fault } {
+    if n.records.is_empty() { n.records.resize(RECORDS, 0) }
+    loop {
+        let got = Os.list(dir, mut n.records.slice_mut(0, RECORDS))?
+        if got == 0 { break }
+        let i: u64 = 0
+        while i < got {
+            // struct linux_dirent64: ino 8, off 8, reclen 2, type 1, then the name and its NUL.
+            let next = i + std.bytes.load_u16_le(n.records, i + 16).to_u64()
+            let end = std.bytes.find_byte(n.records, i + 19, next, 0)
+            let kind = n.records.byte(i + 18)
+            let name = n.records.view_range(i + 19, end)
+            if !name.eq(b".") && !name.eq(b"..") {
+                n.all.push(NameAt { from: n.text.len(), len: name.len().to_u16(), kind })
+                n.text.push_bytes(name)
+            }
+            i = next
+        }
+    }
+}

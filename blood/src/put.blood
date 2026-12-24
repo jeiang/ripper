@@ -1,0 +1,345 @@
+/// `rip FILE...`: what may be trashed, which trash it goes to, and the copy for what has none. docs/design.md §3 and §5.
+namespace rip
+
+/// Where something goes: `dev` is one for each btrfs subvolume, and `fs` one for each filesystem.
+@derive(Eq)
+priv enum Place { Home, Topdir, Copy(str) }
+
+/// Whatever is on the subvolume of the home trash goes there. Another subvolume of that filesystem gets no
+/// trash of its own, which no other program would look for.
+priv fn place_for(dev: u64, fs: u64, home_dev: u64, home_fs: u64) -> Place {
+    if dev == home_dev { .Home }
+    else if fs == home_fs { .Copy("it is on another subvolume of the home trash's filesystem") }
+    else { .Topdir }
+}
+
+/// The trash directories, and what else is the same for all operands.
+priv linear struct Batch {
+    /// The home trash is the first.
+    trashes: Vec<Trash>
+    home_files: std.bytes.Bytes
+    home_fs: u64
+    date: std.time.DateTime
+    /// The trash of the last mount that needed its own.
+    topdir: Option<Chosen> = .None
+}
+
+@derive(Copy)
+priv struct Chosen { mnt: u64, dev: u64, trash: u64 }
+
+priv fn open_batch(c: Context) -> Batch needs { World } fails { Fault } {
+    let path = home_trash_path()?
+    let shown = std.text.from_utf8_lossy(path)
+    let date = local_now()?
+    let opened = open_home(path, true, c.uid) catch { e => fail .Why("$shown: $e") }
+    let .Some(home) = move opened else { fail .Why("$shown: could not open the home trash") }
+    let home_files = join(home.path, b"files")
+    let mount = c.mounts.by_id(home.files_are.mnt)
+    let .Some(m) = mount else {
+        home.close()
+        fail .Why("$shown: its files/ mount is not in /proc/self/mountinfo")
+    }
+    let warnings: Vec<str> = []
+    let trashes = discover(.Some(move home), c.mounts, c.uid, mut warnings)
+    for w in warnings { warn(w) }
+    Batch { trashes: move trashes, home_files, home_fs: m.fs, date }
+}
+
+priv fn Batch.close(move b: Batch) needs { Os } {
+    let Batch { trashes, .. } = move b
+    close_all(move trashes)
+}
+
+/// The directory of an operand. Kept for the next one, which is mostly in the same directory.
+priv linear struct Parent {
+    /// As the operand says it.
+    name: std.bytes.Bytes
+    dir: std.os.Fd
+    is: Meta
+    path: std.bytes.Bytes
+    /// The trash directory that it is in, of the `known` there were.
+    inside: Option<u64>
+    known: u64
+    /// It and the home trash, opened through one mount.
+    route: Option<Route>
+}
+
+priv fn open_parent(c: Context, b: Batch, name: [u8]) -> Parent needs { Os } fails { Fault } {
+    let dir = Os.open(.Cwd, if name.is_empty() { b"."[..] } else { name }, .Pin)?
+    errdefer Os.close(move dir)
+    let is = Os.stat_open(at(dir))?
+    let path = Os.read_link(fd_link(at(dir)))?
+    let ts = b.trashes.view_linear()
+    let near_home = is.file.dev == ts[0].files_are.file.dev
+    let route: Option<Route> = if near_home { c.mounts.route(path, is, b.home_files, ts[0].files_are)? } else { .None }
+    Parent { name: copy_of(name), dir: move dir, is, inside: trash_around(ts, path), path, known: ts.len(), route: move route }
+}
+
+priv fn Parent.close(move p: Parent) needs { Os } {
+    let Parent { dir, route, .. } = move p
+    Os.close(move dir)
+    close_route(move route)
+}
+
+/// Finds the trash directory that `path` is, or is in. Compares files, not paths: another mount may show it elsewhere.
+priv fn trash_around(ts: [Trash], path: [u8]) -> Option<u64> needs { Os } {
+    let end = path.len()
+    loop {
+        if (try Os.follow(if end == 0 { path[..1] } else { path[..end] })) is .Ok(m) {
+            for k in 0..ts.len() { if ts[k].is.file == m.file { return .Some(k) } }
+        }
+        if end <= 1 { return .None }
+        end = std.bytes.rfind_byte(path[..end], '/') ?? 0
+    }
+}
+
+/// Finds a trash directory in `path`, which is in mount `own`, also if other mounts show it elsewhere.
+priv fn trash_below(ts: [Trash], ms: Mounts, own: Mount, path: [u8]) -> Option<u64> {
+    let there = ms.inside(own, path)
+    for k in 0..ts.len() {
+        if is_below(path, ts[k].path) { return .Some(k) }
+        if there is .Some(p) && ms.by_id(ts[k].is.mnt) is .Some(m) && m.fs == own.fs && ms.inside(m, ts[k].path) is .Some(t) && is_below(p, t) { return .Some(k) }
+    }
+    .None
+}
+
+priv fn is_inside(trash: [u8]) -> Fault {
+    .Why("it is inside the trash at ${std.text.from_utf8_lossy(trash)}; use `rip purge` to delete it")
+}
+
+priv enum Done { Moved(std.bytes.Bytes), Copied { to: std.bytes.Bytes, size: u64 }, Declined }
+
+pub fn put(c: Context, a: Args) -> bool needs { World } fails { Fault } {
+    let once = a.has(.Once) && !a.has(.Each) && !a.has(.Force)
+    if once && (a.operands.len() > 3 || a.operands.any({ f => (try Os.stat(.Cwd, f)) is .Ok(m) && m.is_dir() })) {
+        if !confirm("trash ${a.operands.len()} arguments?", "-f")? { return true }
+    }
+    let b = open_batch(c)?
+    let parent: Option<Parent> = .None
+    let ok = true
+    for arg in a.operands {
+        match (try put_one(c, a, mut b, mut parent, arg)) {
+            .Ok(.Moved(to)) => if a.has(.Verbose) { say("trashed '${escape(arg)}' -> ${escape(to)}") }
+            .Ok(.Copied { to, size }) => if a.has(.Verbose) { say("copied '${escape(arg)}' (${human(size)}) -> ${escape(to)}") }
+            .Ok(.Declined) => ()
+            // As `rm -f` does, takes a path whose directory is something else for one that is gone.
+            .Err(e) => if !(a.has(.Force) && (e.is(std.os.ENOENT) || e.is(std.os.ENOTDIR))) {
+                warn("cannot trash '${escape(arg)}': $e")
+                ok = false
+            }
+        }
+    }
+    if move parent is .Some(p) { p.close() }
+    b.close()
+    ok
+}
+
+/// The directory of an operand, its name there, and whether a slash follows it.
+priv fn split_operand(arg: [u8]) -> ([u8], [u8], bool) from { arg } fails { Fault } {
+    let end = arg.len()
+    while end > 0 && arg[end - 1] == '/' { end -= 1 }
+    if end == 0 { fail .Why("'/': refusing to trash the root directory") }
+    let word = arg[..end]
+    let (dir, name) = match std.bytes.rfind_byte(word, '/') {
+        .Some(0) => (word[..1], word[1..])
+        .Some(cut) => (word[..cut], word[cut + 1..])
+        .None => (word[..0], word)
+    }
+    if name.eq(b".") || name.eq(b"..") { fail .Why("'${escape(word)}': refusing to trash '.' or '..'") }
+    (dir, name, end < arg.len())
+}
+
+priv fn put_one(c: Context, a: Args, mut b: Batch, mut parent: Option<Parent>, arg: [u8]) -> Done needs { World } fails { Fault } {
+    let (dir_name, name, slash) = split_operand(arg)?
+    if !(parent is .Some(p) && p.name.view_of().eq(dir_name) && p.known == b.trashes.len_linear()) {
+        let next = open_parent(c, b, dir_name)?
+        if std.mem.replace(mut parent, .Some(move next)) is .Some(last) { last.close() }
+    }
+    let .Some(p) = parent else { fail .Os(std.os.ENOENT) }
+    if !((try Os.follow(p.path)) is .Ok(now) && now.is_same(p.is)) { fail .Why("its parent directory moved while trashing") }
+    let path = join(p.path, name)
+    let m = Os.stat(at(p.dir), name)?
+    if slash && !m.is_dir() {
+        fail .Why(if m.is_link() { "'X/' names a symbolic link; to trash the link, drop the trailing '/'" } else { "Not a directory" })
+    }
+    let .Some(own) = c.mounts.by_id(m.mnt) else { fail .Why("its mount is not in /proc/self/mountinfo") }
+    // Another mount may show it writable, but `rm` would refuse too.
+    if own.ro { fail .Why("its filesystem is read-only") }
+    if c.mounts.conflict(own, path, m.is_mount_root()) is .Some(why) { fail .Why("it $why; not trashing it") }
+    let ts = b.trashes.view_linear()
+    for t in ts { if t.is.file == m.file { fail is_inside(t.path) } }
+    if p.inside is .Some(k) { fail is_inside(ts[k].path) }
+    if trash_below(ts, c.mounts, own, path) is .Some(k) { fail .Why("it contains the trash directory ${std.text.from_utf8_lossy(ts[k].path)}") }
+    if a.has(.Each) && !a.has(.Force) && !confirm("trash '${escape(arg)}'?", "-f")? { return .Declined }
+
+    let why = match place_for(m.file.dev, own.fs, ts[0].files_are.file.dev, b.home_fs) {
+        .Home => {
+            if p.route is .Some(r) {
+                if move_in(ts[0], at(r.from), name, at(r.to), path, b.date)? is .Some(to) { return .Moved(to) }
+                CROSSED
+            } else { "no mount shows both it and the home trash" }
+        }
+        .Topdir => {
+            match b.need_topdir(c, own, m, path)? {
+                .Ok(k) => {
+                    let t = b.trashes.view_linear()[k]
+                    if move_in(t, at(p.dir), name, at(t.files), path, b.date)? is .Some(to) { return .Moved(to) }
+                    CROSSED
+                }
+                .Err(why) => why
+            }
+        }
+        .Copy(why) => why
+    }
+    copy_home(c, a, b, at(p.dir), name, path, m, why)?
+}
+
+priv const CROSSED: str = "the rename crossed a filesystem boundary"
+
+/// Renames `from/name`, which is at `path`, into `t`, whose `files/` is also open as `to`. Answers where it is, or `.None` if that
+/// takes a copy.
+priv fn move_in(t: Trash, from: At, name: [u8], to: At, path: [u8], date: std.time.DateTime) -> Option<std.bytes.Bytes> needs { World } fails { Fault } {
+    t.lock(std.os.LOCK_SH)?
+    defer t.unlock()
+    let taken = t.take_in(from, name, to, name, write_note(t.scope, t.base, path, date)) catch { e => { if e.is(std.os.EXDEV) { return .None } else { fail e } } }
+    .Some(join(join(t.path, b"files"), taken))
+}
+
+/// Which of the trashes is for mount `own`, made if there is none, or why there can be none. Fails if `path` is already in it: the batch
+/// does not know a trash that is damaged, and mending it would trash `path` a second time.
+priv fn Batch.need_topdir(mut b: Batch, c: Context, own: Mount, m: Meta, path: [u8]) -> Result<u64, str> needs { World } fails { Fault } {
+    if b.topdir is .Some(t) && t.mnt == own.id && t.dev == m.file.dev { return .Ok(t.trash) }
+    let point = c.mounts.path(own.point)
+    let found = find_topdir(point, own, m, c.uid) catch { e => return .Err("$e") }
+    let Found { dir, path: trash } = move found
+    if is_below(trash, path) {
+        Os.close(move dir)
+        fail is_inside(trash)
+    }
+    let t = open_topdir_parts(move dir, move trash, point, own, m) catch { e => return .Err("$e") }
+    let k = b.trashes.len_linear()
+    b.trashes.push_linear(move t)
+    b.topdir = .Some(Chosen { mnt: own.id, dev: m.file.dev, trash: k })
+    .Ok(k)
+}
+
+priv linear struct Found { dir: std.os.Fd, path: std.bytes.Bytes }
+
+/// Opens the trash directory of the mount at `point`, or makes it. Every name is looked up in a directory that is open, and never through a
+/// link, or someone who can write there could lead rip elsewhere.
+priv fn find_topdir(point: [u8], own: Mount, m: Meta, uid: u32) -> Found needs { World } fails { Fault } {
+    let top = Os.open(.Cwd, point, .Pin)?
+    defer Os.close(move top)
+    let is = Os.stat_open(at(top))?
+    if is.mnt != own.id { fail .Why("its mount point is covered by another mount") }
+    if is.file.dev != m.file.dev { fail .Why("its mount root is on another subvolume") }
+    if find_admin_trash(at(top), point, uid) is .Some(f) { return move f }
+    let name = ".Trash-$uid"
+    let path = join(point, name)
+    let dir = open_or_make(at(top), name) catch { e => fail .Why(if is_no_dir(e) { "its .Trash-UID is not a directory" } else { "cannot create ${std.text.from_utf8_lossy(path)}: $e" }) }
+    errdefer Os.close(move dir)
+    if Os.stat_open(at(dir))?.uid != uid { fail .Why("its .Trash-UID belongs to another user") }
+    Found { dir: move dir, path }
+}
+
+/// `.Trash/UID`, if an administrator made a sticky `.Trash` for everyone.
+priv fn find_admin_trash(top: At, point: [u8], uid: u32) -> Option<Found> needs { World } {
+    let path = join(point, b".Trash")
+    let shown = std.text.from_utf8_lossy(path)
+    let admin = Os.open(top, b".Trash", .Dir) catch { e => {
+        if is_no_dir(e) { warn("$shown is not a sticky directory; not using it") }
+        return .None
+    } }
+    defer Os.close(move admin)
+    let is = Os.stat_open(at(admin)) catch { _ => return .None }
+    if !is.is_sticky() {
+        warn("$shown is not a sticky directory; not using it")
+        return .None
+    }
+    let dir = open_or_make(at(admin), "$uid") catch { e => {
+        if !is_no_dir(e) { warn("cannot create $shown/$uid: $e; using $shown-$uid") }
+        return .None
+    } }
+    if (try Os.stat_open(at(dir))) is .Ok(own) && own.uid == uid { return .Some(Found { dir: move dir, path: join(path, "$uid") }) }
+    Os.close(move dir)
+    .None
+}
+
+/// Whether opening a directory failed because something else has the name, such as a link.
+priv fn is_no_dir(e: Fault) -> bool { e.is(std.os.ENOTDIR) || e.is(std.os.ELOOP) }
+
+priv fn open_or_make(dir: At, name: [u8]) -> std.os.Fd needs { Os } fails { Fault } {
+    Os.open(dir, name, .Dir) catch { e => {
+        if !e.is(std.os.ENOENT) { fail e }
+        make_dir(dir, name, 0o700)?
+        Os.open(dir, name, .Dir)?
+    } }
+}
+
+/// Completes the trash directory `dir`. What was opened decides, not its path: all of it must be on mount `own` and on the subvolume of `m`.
+priv fn open_topdir_parts(move dir: std.os.Fd, move path: std.bytes.Bytes, base: [u8], own: Mount, m: Meta) -> Trash needs { Os } fails { Fault } {
+    errdefer Os.close(move dir)
+    let shown = std.text.from_utf8_lossy(path)
+    let files = open_or_make(at(dir), b"files") catch { e => fail .Why("$shown/files: $e") }
+    errdefer Os.close(move files)
+    let info = open_or_make(at(dir), b"info") catch { e => fail .Why("$shown/info: $e") }
+    errdefer Os.close(move info)
+    let (is, files_are, info_is) = (Os.stat_open(at(dir))?, Os.stat_open(at(files))?, Os.stat_open(at(info))?)
+    for part in [is, files_are, info_is] {
+        if part.mnt != own.id || part.file.dev != m.file.dev { fail .Why("$shown: its trash directory is on another mount") }
+    }
+    Trash { scope: .Topdir, path: move path, base: copy_of(base), dir: move dir, files: move files, info: move info, is, files_are }
+}
+
+priv fn summary(kept: Vec<Kept>) -> str { std.text.join(["${escape(k.path)}: ${k.why}" for k in kept], "; ") }
+
+/// Copies `from/name`, which is at `path`, into the home trash, and then deletes it. The copy, its `.trashinfo` and its
+/// name are on disk before anything goes, and only what the copy holds goes.
+priv fn copy_home(c: Context, a: Args, b: Batch, from: At, name: [u8], path: [u8], m: Meta, why: str) -> Done needs { World } fails { Fault } {
+    if c.config.fallback == .Refuse {
+        fail .Why("no usable trash on its filesystem ($why); left it untouched (fallback = \"refuse\" in ${std.text.from_utf8_lossy(c.config.path)})")
+    }
+    let home = b.trashes[0]
+    let w = walk(from, name, .Move { uid: c.uid })?
+    if w.problem is .Some(problem) { fail .Why("$problem; not copying it") }
+    let shown = escape(path)
+    if !a.has(.Force) && w.size > c.config.copy_threshold {
+        let home_shown = std.text.from_utf8_lossy(home.path)
+        let question = "'$shown' (${human(w.size)}) has no usable trash on its filesystem ($why). Copy it into $home_shown and delete the original?"
+        if !confirm(question, "-f")? { return .Declined }
+    }
+    warn("'$shown' has no usable trash on its filesystem ($why); copying ${human(w.size)} into the home trash")
+
+    home.lock(std.os.LOCK_SH)?
+    defer home.unlock()
+    let taken = store_copy(home, from, name, mut w.tree, write_note(.Home, home.base, path, b.date))?
+    let to = join(join(home.path, b"files"), taken)
+    // What was just stored, to delete exactly that if the original stays.
+    let c2 = Contents.new()
+    let note = read_note_file(home, taken, .Act, mut c2.notes)
+    let stored = try Os.stat(at(home.files), taken)
+    Os.syncfs(at(home.files))?
+
+    let gone = remove_copied(from, name, m.mnt, w.tree)
+    if !gone.any {
+        if stored is .Ok(s) && note is .Some(n) { c2.discard_entry(home, c.mounts, taken, s.file, n)? }
+        fail .Why("it changed while it was copied; left it untouched (${summary(gone.kept)})")
+    }
+    if !gone.kept.is_empty() {
+        fail .Why("the trash holds a complete copy (${escape(to)}); these source entries were kept: ${summary(gone.kept)}")
+    }
+    .Copied { to, size: w.size }
+}
+
+/// Copies `from/name` into a staging box of `home`, notes in `tree` what the copy holds, and moves it to `files/`. Answers its name there.
+priv fn store_copy(home: Trash, from: At, name: [u8], mut tree: Tree, note: [u8]) -> std.bytes.Bytes needs { Os } fails { Fault } {
+    let .Some(staging) = home.staging(true)? else { fail .Os(std.os.ENOENT) }
+    defer Os.close(move staging)
+    let box = make_box(at(staging), "put")?
+    errdefer box.abandon(at(staging), home.is.mnt)
+    Os.copy(from, name, at(box.dir), b"item") catch { e => fail .Why("copying into the home trash failed: $e; left it untouched") }
+    tree.verify(at(box.dir), b"item") catch { e => fail .Why("could not verify the copy: $e; left it untouched") }
+    let taken = home.take_in(at(box.dir), b"item", at(home.files), name, note)?
+    box.finish(at(staging))
+    taken
+}

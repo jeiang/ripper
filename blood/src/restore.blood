@@ -1,0 +1,362 @@
+/// `list`, `restore`, `undo` and `purge`, and how the person says what they mean. docs/design.md §5.3.
+namespace rip
+
+/// Adds `path` as it is shown: from `cwd` on if it is in it. `plain` leaves out nothing that a terminal could act on.
+priv fn push_path(mut out: std.bytes.Bytes, cwd: [u8], path: [u8], plain: bool) {
+    let rest: [u8] = if below(cwd, path) is .Some(rest) { if rest.is_empty() { b"." } else { rest[1..] } } else { path }
+    if plain { out.push_bytes(rest) } else { out.push_str(escape(rest)) }
+}
+
+priv fn shown(cwd: [u8], path: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    push_path(mut out, cwd, path, false)
+    out.into_str_lossy()
+}
+
+/// Writes to standard output. A reader that has seen enough is no failure.
+priv fn print(text: [u8]) needs { std.sys.Stdio } fails { Fault } {
+    std.sys.Stdio.write_out(text) catch { e => if !(e.kind is .BrokenPipe) { fail .Why("$e") } }
+}
+
+pub fn list(c: Context, a: Args) -> bool needs { World } fails { Fault } {
+    let (ts, all) = load_all(c.mounts, c.uid, .Show)?
+    close_all(move ts)
+    for w in all.warnings { warn(w) }
+    let (null, plain) = (a.has(.Null), a.has(.Null) || !std.sys.Stdio.is_tty(1))
+    let order = all.items_below(a, c.cwd)
+    order.sort_unstable_by { x, y =>
+        let (p, q) = (all.entries[x], all.entries[y])
+        if p.date == q.date { compare_paths(all.original(x), all.original(y)) } else { p.date.cmp(q.date) }
+    }
+    let out = std.bytes.Bytes.with_capacity(order.len() * 64)
+    for k in order {
+        push_time(mut out, all.entries[k].date, ' ')
+        out.push_str(if null { "\t" } else { "  " })
+        push_path(mut out, c.cwd, all.original(k), plain)
+        out.push_byte(if null { 0 } else { '\n' })
+    }
+    print(out)?
+    true
+}
+
+/// Where entry `k` was. Nothing for an orphan.
+priv fn Contents.original(c: Contents, k: u64) -> [u8] from { c } {
+    match c.entries[k].original {
+        .Some(path) => path.of(c.text)
+        .None => c.text.view_range(0, 0)
+    }
+}
+
+/// The items, without orphans, that were in `cwd`, or all of them if `a` says so.
+priv fn Contents.items_below(c: Contents, a: Args, cwd: [u8]) -> Vec<u64> {
+    let everything = a.has(.All)
+    [k for k in 0..c.entries.len() if c.entries[k].original is .Some(_) && (everything || is_below(cwd, c.original(k)))]
+}
+
+/// Where entry `e` is now.
+priv fn Contents.place(c: Contents, ts: [Trash], e: Entry) -> std.bytes.Bytes { join(join(ts[e.trash].path, b"files"), c.view(e.name)) }
+
+/// An operand of `restore` or `purge` as an absolute path. Links are followed as they were when it was trashed: in its directory, which may be
+/// gone by now, but not the last one.
+priv fn resolve_operand(cwd: [u8], operand: [u8]) -> std.bytes.Bytes needs { Os } {
+    let path = clean(if operand.starts_with(b"/") { copy_of(operand) } else { join(cwd, operand) })
+    let (dir, name) = split_last(path)
+    if !name.is_empty() && !name.eq(b"..") && (try resolve(dir)) is .Ok(real) { return join(real, name) }
+    let out = bytes_of("/")
+    let from: u64 = 1
+    while from < path.len() {
+        let to = std.bytes.find_byte(path, from, path.len(), '/')
+        let part = path.view_range(from, to)
+        from = to + 1
+        out = if part.eq(b"..") { copy_of(split_last(out).0) } else { join(out, part) }
+    }
+    out
+}
+
+/// The entry that `path` names by its place in a trash directory, if it does.
+priv fn Contents.entry_at(c: Contents, ts: [Trash], path: [u8], orphans: bool, verb: str) -> Option<u64> needs { Os } fails { Fault } {
+    let (dir, name) = split_last(path)
+    loop {
+        if (try Os.follow(dir)) is .Ok(m) && ts.find_index({ t => t.files_are.file == m.file }) is .Some(t) {
+            if dir.len() + name.len() + 1 < path.len() { fail .Why("${escape(path)}: $verb the whole item '${escape(name)}'") }
+            for k in 0..c.entries.len() {
+                let e = c.entries[k]
+                if e.trash != t || !c.view(e.name).eq(name) { continue }
+                if e.original is .None && !orphans { fail .Why("${escape(path)}: no valid .trashinfo (try `rip purge`)") }
+                return .Some(k)
+            }
+            return .None
+        }
+        if dir.len() == 1 { return .None }
+        let (above, last) = split_last(dir)
+        dir = above
+        name = last
+    }
+}
+
+/// What the operands name, or what the person picks if there are none. Fails before anything is changed if one of them names nothing.
+priv fn Contents.choose(c: Contents, ctx: Context, a: Args, ts: [Trash], verb: str, orphans: bool) -> Vec<u64> needs { World } fails { Fault } {
+    if a.operands.is_empty() {
+        let pool = c.items_below(a, ctx.cwd)
+        if pool.is_empty() { fail .Why("nothing trashed under ${escape(ctx.cwd)} (try --all)") }
+        return c.pick(ctx, pool, verb)?
+    }
+    let chosen: Vec<u64> = []
+    for operand in a.operands {
+        let path = resolve_operand(ctx.cwd, operand)
+        let found: Vec<u64> = if c.entry_at(ts, path, orphans, verb)? is .Some(k) { [k] } else {
+            [k for k in 0..c.entries.len() if c.entries[k].original is .Some(_) && c.original(k).eq(path)]
+        }
+        if found.is_empty() { fail .Why("nothing in the trash has the original path ${escape(path)}") }
+        if found.len() > 1 {
+            if !std.sys.Stdio.is_tty(0) { fail c.list_variants(ts, path, found) }
+            found = c.pick(ctx, found, verb)?
+        }
+        for k in found { if !chosen.contains(k) { chosen.push(k) } }
+    }
+    chosen
+}
+
+priv fn Contents.list_variants(c: Contents, ts: [Trash], path: [u8], found: Vec<u64>) -> Fault {
+    let text = "${escape(path)} names ${found.len()} trashed items; pass one of these trash paths instead:"
+    for k in found { text.push("\n  ${show_time(c.entries[k].date)}  ${escape(c.place(ts, c.entries[k]))}") }
+    .Why(text)
+}
+
+/// Has the person pick from `pool` with fzf. Only the number that each line starts with is read back.
+priv fn Contents.pick(c: Contents, ctx: Context, pool: Vec<u64>, verb: str) -> Vec<u64> needs { World } fails { Fault } {
+    if !std.sys.Stdio.is_tty(0) { fail .Why("the picker needs a terminal; pass paths instead") }
+    let words = ["fzf", "--multi", "--read0", "--print0", "--delimiter=\t", "--with-nth=2..", "--tiebreak=index", "--prompt=$verb> "]
+    let input = std.bytes.Bytes.new()
+    for n in 0..pool.len() {
+        input.push_u64(n)
+        input.push_byte('\t')
+        push_time(mut input, c.entries[pool[n]].date, ' ')
+        input.push_byte('\t')
+        push_path(mut input, ctx.cwd, c.original(pool[n]), false)
+        input.push_byte(0)
+    }
+    let ran = Os.pick([bytes_of(w) for w in words], input) catch { e =>
+        fail .Why(if e.is(std.os.ENOENT) { "fzf is not on PATH; install fzf or pass paths" } else { "cannot run fzf: $e" })
+    }
+    match ran.code {
+        .Some(0) => ()
+        // Nothing matched, or the person left.
+        .Some(1) | .Some(130) => return []
+        _ => fail .Why("fzf failed")
+    }
+    let picked: Vec<u64> = []
+    let from: u64 = 0
+    while from < ran.said.len() {
+        let i = from
+        let n = std.bytes.parse_u64(ran.said, 10, mut i) ?? pool.len()
+        if n >= pool.len() || i == ran.said.len() || ran.said.byte(i) != '\t' { fail .Why("fzf returned an unknown record") }
+        picked.push(pool[n])
+        from = std.bytes.find_byte(ran.said, i, ran.said.len(), 0) + 1
+    }
+    picked
+}
+
+pub fn restore(c: Context, a: Args) -> bool needs { World } fails { Fault } {
+    let (ts, all) = load_all(c.mounts, c.uid, .Act)?
+    defer close_all(move ts)
+    for w in all.warnings { warn(w) }
+    let chosen = all.choose(c, a, ts.view_linear(), "restore", false)?
+    all.restore_all(c, a, ts.view_linear(), move chosen)
+}
+
+/// Restores everything that the last run of rip trashed: it all has the same date.
+pub fn undo(c: Context, a: Args) -> bool needs { World } fails { Fault } {
+    let (ts, all) = load_all(c.mounts, c.uid, .Act)?
+    defer close_all(move ts)
+    for w in all.warnings { warn(w) }
+    let items = all.items_below(a, b"/")
+    if items.is_empty() { fail .Why("nothing to undo") }
+    let newest = all.entries[items[0]].date
+    for k in items { if all.entries[k].date > newest { newest = all.entries[k].date } }
+    items.retain { k => all.entries[k].date == newest }
+    all.restore_all(c, a, ts.view_linear(), move items)
+}
+
+/// Restores what is in `chosen`, a directory before what was in it. What was in one that did not come back stays in the trash too, or
+/// it would get a new directory in its place.
+priv fn Contents.restore_all(c: Contents, ctx: Context, a: Args, ts: [Trash], move chosen: Vec<u64>) -> bool needs { World } {
+    chosen.sort_unstable_by { x, y =>
+        let (p, q) = (c.original(x), c.original(y))
+        let (m, n) = (p.count_byte('/'), q.count_byte('/'))
+        if m == n { std.bytes.cmp(p, q) } else { m.cmp(n) }
+    }
+    let plain = !std.sys.Stdio.is_tty(1)
+    let stuck: Vec<u64> = []
+    let ok = true
+    for k in chosen {
+        let path = c.original(k)
+        if stuck.find_index({ s => is_below(c.original(s), path) }) is .Some(s) {
+            warn("cannot restore '${escape(path)}': its parent ${escape(c.original(stuck[s]))} was not restored; it stays in the trash")
+            ok = false
+            continue
+        }
+        match (try c.restore_one(ctx, a, ts[c.entries[k].trash], c.entries[k], path)) {
+            .Ok(.Some(to)) => {
+                let line = std.bytes.Bytes.new()
+                push_path(mut line, ctx.cwd, to, plain)
+                line.push_byte('\n')
+                let _ = try print(line)
+            }
+            .Ok(.None) => stuck.push(k)
+            .Err(e) => {
+                warn("cannot restore '${escape(path)}': $e")
+                ok = false
+                stuck.push(k)
+            }
+        }
+    }
+    ok
+}
+
+/// The directory to restore into, and which directories had to be made for that.
+priv linear struct Target { dir: std.os.Fd, made: Vec<Made> }
+priv linear struct Made { above: std.os.Fd, name: std.bytes.Bytes }
+
+/// Closes it, and if `undo` also deletes the directories that were made, the innermost first.
+priv fn Target.close(move t: Target, undo: bool) needs { Os } {
+    let Target { dir, made } = move t
+    Os.close(move dir)
+    while made.try_pop() is .Some(Made { above, name }) {
+        if undo { let _ = try Os.rmdir(at(above), name) }
+        Os.close(move above)
+    }
+    made.drain_with { move m => m.close() }
+}
+
+priv fn Made.close(move m: Made) needs { Os } {
+    let Made { above, .. } = move m
+    Os.close(move above)
+}
+
+/// Opens `path` below `base`, and makes what is missing. If `beneath`, no link in it can lead out of `base`.
+priv fn open_target(base: At, path: [u8], beneath: bool) -> Target needs { Os } fails { Fault } {
+    let first = try Os.open_below(base, if path.is_empty() { b"."[..] } else { path }, beneath)
+    match move first {
+        .Ok(dir) => return Target { dir: move dir, made: Vec.new_linear<Made>() }
+        .Err(e) => if !e.is(std.os.ENOENT) { fail e }
+    }
+    let t = Target { dir: Os.open_below(base, b".", beneath)?, made: Vec.new_linear<Made>() }
+    errdefer t.close(true)
+    let from: u64 = 0
+    while from < path.len() {
+        let to = std.bytes.find_byte(path, from, path.len(), '/')
+        let made = false
+        let next = Os.open_below(base, path[..to], beneath) catch { e => {
+            if !e.is(std.os.ENOENT) { fail e }
+            Os.mkdir(at(t.dir), path[from..to], 0o777)?
+            made = true
+            Os.open_below(base, path[..to], beneath)?
+        } }
+        let last = std.mem.replace(mut t.dir, move next)
+        if made { t.made.push_linear(Made { above: move last, name: copy_of(path[from..to]) }) } else { Os.close(move last) }
+        from = to + 1
+    }
+    move t
+}
+
+/// Renames to `new`, or if `rename` to the first name like it that is free. Answers the name.
+priv fn rename_free(from: At, name: [u8], to: At, new: [u8], rename: bool) -> std.bytes.Bytes needs { Os } fails { Fault } {
+    for k in 0..100_000u64 {
+        let free = candidate(new, k, 0)
+        let .Err(e) = try rename_fresh(from, name, to, free) else { return free }
+        if !rename || !e.is(std.os.EEXIST) { fail e }
+    }
+    fail .Why("no free name")
+}
+
+/// Restores `e`, which was at `path`, and answers where it is now, or `.None` if the person did not want it copied. It is renamed if a mount shows both
+/// places. Otherwise it is copied, and the copy is on disk before the entry goes.
+priv fn Contents.restore_one(c: Contents, ctx: Context, a: Args, t: Trash, e: Entry, path: [u8]) -> Option<std.bytes.Bytes> needs { World } fails { Fault } {
+    let (up, name) = split_last(path)
+    if name.is_empty() { fail .Why("bad original path") }
+    let rename = a.has(.Rename)
+    let base = if t.scope == .Home { Os.open(.Cwd, b"/", .Pin)? } else { t.open_base()? }
+    defer Os.close(move base)
+    let start = if t.scope == .Home { up[1..] } else {
+        let rest = below(t.base, up) ?? fail .Why("its original path is outside the topdir")
+        if rest.is_empty() { rest } else { rest[1..] }
+    }
+    let target = open_target(at(base), start, t.scope == .Topdir)?
+    let kept = false
+    defer target.close(!kept)
+    let to = at(target.dir)
+    let place = join(join(t.path, b"files"), c.view(e.name))
+    if !rename && (try Os.stat(to, name)) is .Ok(_) { fail .Why("it exists; use `rip restore --rename ${escape(place)}`") }
+    let is = Os.stat_open(to)?
+    let dir = Os.read_link(fd_link(to))?
+    let entry_name = c.view(e.name)
+    let route: Option<Route> = if is.file.dev == t.files_are.file.dev { ctx.mounts.route(split_last(place).0, t.files_are, dir, is)? } else { .None }
+    defer close_route(move route)
+    // Asked before the lock is taken, since `empty` would wait for the answer.
+    if route is .None && !a.has(.Yes) {
+        let size = walk(at(t.files), entry_name, .Measure)?.size
+        if size > ctx.config.copy_threshold && !confirm("copy ${human(size)} back to ${escape(path)}?", "-y")? { return .None }
+    }
+    t.lock(std.os.LOCK_SH)?
+    defer t.unlock()
+    if !c.still_same(t, e) { fail changed() }
+    let .Some(note) = e.note else { fail changed() }
+    if route is .Some(r) {
+        match (try rename_free(at(r.from), entry_name, at(r.to), name, rename)) {
+            .Ok(taken) => {
+                kept = true
+                // A put may have used the name since.
+                if c.note_is_same(t, entry_name, note) { unlink_note(t, entry_name) }
+                return .Some(join(dir, taken))
+            }
+            .Err(why) => if !why.is(std.os.EXDEV) { fail why }
+        }
+        if !a.has(.Yes) && walk(at(t.files), entry_name, .Measure)?.size > ctx.config.copy_threshold {
+            fail .Why("it must be copied instead of renamed, which needs confirmation; run the command again")
+        }
+    }
+    let taken = c.copy_back(t, e, to, is.mnt, name, rename)?
+    kept = true
+    Os.syncfs(to)?
+    if (try c.discard_entry(t, ctx.mounts, entry_name, e.file, note)) is .Err(why) { warn("restored, but the trash copy remains: $why") }
+    .Some(join(dir, taken))
+}
+
+/// Copies `e` into a staging box in `to`, and moves the copy to `name` once it is complete. Answers its name.
+priv fn Contents.copy_back(c: Contents, t: Trash, e: Entry, to: At, mnt: u64, name: [u8], rename: bool) -> std.bytes.Bytes needs { Os } fails { Fault } {
+    let box = make_box(to, ".rip-restore")?
+    errdefer box.abandon(to, mnt)
+    if !c.still_same(t, e) { fail changed() }
+    Os.copy(at(t.files), c.view(e.name), at(box.dir), b"item") catch { why => fail .Why("copying back failed: $why") }
+    let taken = rename_free(at(box.dir), b"item", to, name, rename)?
+    box.finish(to)
+    taken
+}
+
+priv fn changed() -> Fault { .Why("it changed since it was listed; run the command again") }
+
+pub fn purge(c: Context, a: Args) -> bool needs { World } fails { Fault } {
+    let (ts, all) = load_all(c.mounts, c.uid, .Act)?
+    defer close_all(move ts)
+    for w in all.warnings { warn(w) }
+    let chosen = all.choose(c, a, ts.view_linear(), "purge", true)?
+    if !a.has(.Yes) {
+        for n in 0..std.num.min(chosen.len(), 20) {
+            let e = all.entries[chosen[n]]
+            let what = if e.original is .Some(_) { shown(c.cwd, all.original(chosen[n])) } else { "${escape(all.place(ts.view_linear(), e))} (orphan, no .trashinfo)" }
+            std.sys.Stdio.eprintln("  ${show_time(e.date)}  $what")
+        }
+        if chosen.len() > 20 { std.sys.Stdio.eprintln("  and ${chosen.len() - 20} more") }
+        if !confirm("permanently delete these ${chosen.len()} items?", "-y")? { return true }
+    }
+    let ok = true
+    for t in 0..ts.len_linear() {
+        let doomed = [k for k in chosen if all.entries[k].trash == t]
+        for k in all.delete(ts.view_linear()[t], c.mounts, doomed, [], false).kept {
+            warn("cannot delete '${escape(k.path)}': ${k.why}")
+            ok = false
+        }
+    }
+    ok
+}

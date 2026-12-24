@@ -1,0 +1,305 @@
+/// Local times as `.trashinfo` files and listings write them, and how long ago `--older-than` is.
+namespace rip
+
+pub fn local_now() -> std.time.DateTime needs { std.sys.Clock } fails { Fault } {
+    std.time.local(std.sys.Clock.wall()) catch { e => fail .Why("$e") }
+}
+
+/// `t` on the local clock. One that no clock can show, which only a damaged filesystem reports, is 1970.
+pub fn local_time(t: Stamp) -> std.time.DateTime needs { std.sys.Clock } {
+    let ns = (t.sec.checked_mul(1_000_000_000) ?? 0).checked_add(t.nsec.to_i64()) ?? 0
+    let at = std.time.Timestamp { ns }
+    std.time.local(at) ?? std.time.utc(at)
+}
+
+/// Writes `2026-09-21`, `between`, and `10:30:05`.
+pub fn push_time(mut out: std.bytes.Bytes, t: std.time.DateTime, between: u8) {
+    let year = t.date.year.to_u64()
+    push_two(mut out, year / 100)
+    push_two(mut out, year % 100)
+    let rest: [(u8, u64); 5] = [
+        ('-', t.date.month.to_u64()), ('-', t.date.day.to_u64()), (between, t.time.hour.to_u64()), (':', t.time.minute.to_u64()), (':', t.time.second.to_u64())
+    ]
+    for (mark, n) in rest {
+        out.push_byte(mark)
+        push_two(mut out, n)
+    }
+}
+
+priv fn push_two(mut out: std.bytes.Bytes, n: u64) {
+    out.push_byte('0' + (n / 10 % 10).to_u8())
+    out.push_byte('0' + (n % 10).to_u8())
+}
+
+pub fn show_time(t: std.time.DateTime) -> str {
+    let out = std.bytes.Bytes.new()
+    push_time(mut out, t, ' ')
+    out.into_str_lossy()
+}
+
+/// Reads `least` to `most` digits.
+priv fn digits(t: [u8], mut i: u64, least: u64, most: u64) -> Option<u64> {
+    let n: u64 = 0
+    let count: u64 = 0
+    while count < most && i < t.len() && t[i] >= '0' && t[i] <= '9' {
+        n = n * 10 + (t[i] - '0').to_u64()
+        count += 1
+        i += 1
+    }
+    if count < least { .None } else { .Some(n) }
+}
+
+priv fn skip(t: [u8], mut i: u64, c: u8) -> bool {
+    let hit = i < t.len() && t[i] == c
+    if hit { i += 1 }
+    hit
+}
+
+/// Reads `DeletionDate`: `2026-09-21T10:30:05` as the specification has it, and what other programs
+/// write. The date may have no dashes, and then the hour may have one digit; the time may be cut
+/// short, and may have a fraction and an offset, which says nothing about the local clock.
+pub fn read_time(text: [u8]) -> Option<std.time.DateTime> {
+    let t = text.trim_ascii()
+    let i: u64 = 0
+    let year = digits(t, mut i, 4, 4)?
+    let dashed = skip(t, mut i, '-')
+    let month = digits(t, mut i, 2, 2)?
+    if dashed && !skip(t, mut i, '-') { return .None }
+    let day = digits(t, mut i, 2, 2)?
+    let (hour, minute, second, nano): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    if i < t.len() {
+        if !skip(t, mut i, 'T') && !skip(t, mut i, 't') && !skip(t, mut i, ' ') { return .None }
+        let least: u64 = if dashed { 2 } else { 1 }
+        hour = digits(t, mut i, least, 2)?
+        let colons = skip(t, mut i, ':')
+        if colons || (i < t.len() && t[i] >= '0' && t[i] <= '9') {
+            minute = digits(t, mut i, least, 2)?
+            if if colons { skip(t, mut i, ':') } else { i < t.len() && t[i] >= '0' && t[i] <= '9' } {
+                second = digits(t, mut i, least, 2)?
+                // A leap second.
+                if second == 60 { second = 59 }
+                if skip(t, mut i, '.') || skip(t, mut i, ',') {
+                    let from = i
+                    nano = digits(t, mut i, 1, 9)?
+                    for _ in i - from..9 { nano *= 10 }
+                }
+            }
+        }
+        if !is_zone(t[i..]) { return .None }
+    }
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59 { return .None }
+    let date = std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8())) catch { std.Malformed { .. } => return .None }
+    let time = std.time.TimeOfDay { hour: std.time.Hour(hour.to_u8()), minute: std.time.Minute(minute.to_u8()), second: std.time.Second(second.to_u8()), nano: std.time.Nano(nano.to_u32()) }
+    .Some(std.time.DateTime { date, time })
+}
+
+/// Whether `t` is nothing, or an offset such as `+02:00`, a zone such as `[Europe/Paris]`, or both.
+priv fn is_zone(t: [u8]) -> bool {
+    let i: u64 = 0
+    if skip(t, mut i, '+') || skip(t, mut i, '-') {
+        let count: u64 = 0
+        loop {
+            if digits(t, mut i, 2, 2) is .None { return false }
+            count += 1
+            if count == 3 || !(skip(t, mut i, ':') || (i < t.len() && t[i] >= '0' && t[i] <= '9')) { break }
+        }
+    }
+    while skip(t, mut i, '[') {
+        let end = std.bytes.find_byte(t, i, t.len(), ']')
+        if end == i || end == t.len() { return false }
+        i = end + 1
+    }
+    i == t.len()
+}
+
+/// A length of time as a person says it. Months and days have no fixed length, so they are kept apart.
+@derive(Copy, Eq, Show)
+pub struct Age { months: i64 = 0, days: i64 = 0, seconds: i64 = 0, nanos: i64 = 0 }
+
+priv const HOUR: i64 = 3_600_000_000_000
+priv const MINUTE: i64 = 60_000_000_000
+priv const SECOND: i64 = 1_000_000_000
+priv const HOURS_AT: u64 = 4
+
+/// Reads an age such as `30d`, `2 weeks`, `1 day 02:30:00` or `P1M`.
+pub fn read_age(text: [u8]) -> Age fails { Fault } {
+    let i: u64 = 0
+    let minus = skip(text, mut i, '-')
+    if !minus { let _ = skip(text, mut i, '+') }
+    let iso = skip(text, mut i, 'P') || skip(text, mut i, 'p')
+    let (age, ago) = (if iso { read_iso(text, mut i) } else { read_friendly(text, mut i) }) ?? fail not_an_age(text)
+    if i < text.len() || (minus && ago) { fail not_an_age(text) }
+    if (minus || ago) && !(age == Age {}) { fail .Why("invalid duration \"${escape(text)}\": must not be negative") }
+    age
+}
+
+priv fn not_an_age(text: [u8]) -> Fault {
+    .Why("invalid duration \"${escape(text)}\": write it like 30d, 2 weeks, 1 day 12 hours or P1M, with the largest unit first")
+}
+
+/// Adds `n` and its fraction of the unit at `at`.
+priv fn Age.add(mut a: Age, at: u64, n: i64, fraction: i64) -> Option<()> {
+    let (months, days, nanos, most) = unit_at(at)
+    if n > most { return .None }
+    a.months += n * months
+    a.days += n * days
+    if nanos > 0 {
+        // Whole seconds are kept apart: nanoseconds alone would end after 292 years.
+        let per = SECOND / nanos
+        let seconds = if per > 0 { n / per } else { (try n.checked_mul(nanos / SECOND)).ok()? }
+        let rest = if per > 0 { n % per * nanos } else { 0 }
+        // A fraction is in billionths of the unit.
+        let part = if nanos >= SECOND { fraction * (nanos / SECOND) } else { fraction / per }
+        a.nanos += rest + part
+        a.seconds = (try a.seconds.checked_add(seconds + a.nanos / SECOND)).ok()?
+        a.nanos = a.nanos % SECOND
+    }
+    .Some(())
+}
+
+/// How many months, days or nanoseconds the unit at `at` is, and how many of it there can be.
+priv fn unit_at(at: u64) -> (i64, i64, i64, i64) {
+    match at {
+        0 => (12, 0, 0, 19_998)
+        1 => (1, 0, 0, 239_976)
+        2 => (0, 7, 0, 1_043_497)
+        3 => (0, 1, 0, 7_304_484)
+        4 => (0, 0, HOUR, std.i64.MAX)
+        5 => (0, 0, MINUTE, std.i64.MAX)
+        6 => (0, 0, SECOND, std.i64.MAX)
+        7 => (0, 0, 1_000_000, std.i64.MAX)
+        8 => (0, 0, 1_000, std.i64.MAX)
+        _ => (0, 0, 1, std.i64.MAX)
+    }
+}
+
+priv const NAMES: [str; 10] = [
+    " years year yrs yr y ", " months month mos mo ", " weeks week wks wk w ", " days day d "
+    " hours hour hrs hr h ", " minutes minute mins min m ", " seconds second secs sec s "
+    " milliseconds millisecond millis milli msecs msec ms ", " microseconds microsecond micros micro usecs usec us \u{b5}s "
+    " nanoseconds nanosecond nanos nano nsecs nsec ns "
+]
+
+/// Reads a whole number that fits.
+priv fn whole(t: [u8], mut i: u64) -> Option<i64> {
+    if i == t.len() || t[i] < '0' || t[i] > '9' { return .None }
+    (try std.bytes.parse_i64(t, 10, mut i)).ok()
+}
+
+/// Reads what follows a decimal mark, in billionths.
+priv fn fraction_at(t: [u8], mut i: u64) -> Option<i64> {
+    let from = i
+    let n = digits(t, mut i, 1, 9)?
+    for _ in i - from..9 { n *= 10 }
+    .Some(n.to_i64())
+}
+
+priv fn skip_blanks(t: [u8], mut i: u64) -> bool {
+    let from = i
+    while i < t.len() && std.bytes.is_space(t[i]) { i += 1 }
+    i > from
+}
+
+priv fn read_friendly(t: [u8], mut i: u64) -> Option<(Age, bool)> {
+    let age = Age {}
+    let next: u64 = 0
+    loop {
+        let n = whole(t, mut i)?
+        if skip(t, mut i, ':') {
+            // HH:MM:SS, which ends it.
+            if next > HOURS_AT { return .None }
+            age.add(HOURS_AT, n, 0)?
+            age.add(HOURS_AT + 1, whole(t, mut i)?, 0)?
+            if !skip(t, mut i, ':') { return .None }
+            let seconds = whole(t, mut i)?
+            age.add(HOURS_AT + 2, seconds, if skip(t, mut i, '.') || skip(t, mut i, ',') { fraction_at(t, mut i)? } else { 0 })?
+            break
+        }
+        let split = skip(t, mut i, '.') || skip(t, mut i, ',')
+        let fraction = if split { fraction_at(t, mut i)? } else { 0 }
+        let _ = skip_blanks(t, mut i)
+        let from = i
+        while i < t.len() && ((t[i] >= 'a' && t[i] <= 'z') || t[i] >= 0x80) { i += 1 }
+        let name = " ${std.text.from_utf8_lossy(t[from..i])} "
+        let at = NAMES.find_index({ names => names.contains(name) })?
+        if at < next || (split && at < HOURS_AT) { return .None }
+        age.add(at, n, fraction)?
+        next = at + 1
+        if skip(t, mut i, ',') {
+            if !skip_blanks(t, mut i) { return .None }
+        } else {
+            let _ = skip_blanks(t, mut i)
+            if split || i == t.len() || t[i] < '0' || t[i] > '9' { break }
+        }
+    }
+    let _ = skip_blanks(t, mut i)
+    let ago = t[i..].starts_with(b"ago")
+    if ago {
+        i += 3
+        let _ = skip_blanks(t, mut i)
+    }
+    .Some((age, ago))
+}
+
+/// Reads the rest of an ISO 8601 duration, after its `P`.
+priv fn read_iso(t: [u8], mut i: u64) -> Option<(Age, bool)> {
+    let age = Age {}
+    let next: u64 = 0
+    let parts: u64 = 0
+    while i < t.len() {
+        if next <= HOURS_AT && (skip(t, mut i, 'T') || skip(t, mut i, 't')) {
+            next = HOURS_AT
+            parts = 0
+            if i == t.len() { return .None }
+        }
+        let n = whole(t, mut i)?
+        let split = skip(t, mut i, '.') || skip(t, mut i, ',')
+        let fraction = if split { fraction_at(t, mut i)? } else { 0 }
+        if i == t.len() { return .None }
+        let letters = if next >= HOURS_AT { "    hms" } else { "ymwd" }
+        let at = std.bytes.find_byte(letters, 0, letters.len(), t[i] | 0x20)
+        if at == letters.len() || at < next || (split && at < HOURS_AT) { return .None }
+        i += 1
+        age.add(at, n, fraction)?
+        next = if split { 7 } else { at + 1 }
+        parts += 1
+    }
+    if parts == 0 { .None } else { .Some((age, false)) }
+}
+
+/// The local time that was `age` before `now`. Months and days go back on the calendar and keep the time of
+/// day; hours and less go back in elapsed time.
+pub fn before(now: std.time.Timestamp, age: Age) -> std.time.DateTime needs { std.sys.Clock } fails { Fault } {
+    let here = std.time.local(now) catch { e => fail .Why("$e") }
+    let too_far = Fault.Why("--older-than goes back further than the calendar does")
+    let .Some(month) = std.time.add_months_checked(here.date, 0 - age.months) else { fail too_far }
+    let .Some(date) = std.time.add_days_checked(month, 0 - age.days) else { fail too_far }
+    if date.year < -9999 { fail too_far }
+    let there = std.time.DateTime { date, time: here.time }
+    if age.seconds == 0 && age.nanos == 0 { return there }
+    let nanos = there.time.nano.to_i64() - age.nanos
+    let seconds = to_seconds(there) - age.seconds - (if nanos < 0 { 1 } else { 0 })
+    let local = seconds + offset_at(seconds)
+    let day = std.i64.div_floor(local, 86_400)
+    if day < std.time.CIVIL_MIN_DAY || std.time.civil_from_days(day).year < -9999 { fail too_far }
+    let clock = (local - day * 86_400).to_u64()
+    let time = std.time.TimeOfDay {
+        hour: std.time.Hour((clock / 3600).to_u8()), minute: std.time.Minute((clock / 60 % 60).to_u8())
+        second: std.time.Second((clock % 60).to_u8()), nano: std.time.Nano((if nanos < 0 { nanos + SECOND } else { nanos }).to_u32())
+    }
+    std.time.DateTime { date: std.time.civil_from_days(day), time }
+}
+
+/// Seconds since 1970 at a local time. One that the clock skipped counts from before the skip, and of one
+/// that it showed twice this is the first.
+priv fn to_seconds(t: std.time.DateTime) -> i64 needs { std.sys.Clock } {
+    let local = std.time.days_from_civil(t.date) * 86_400 + t.time.hour.to_i64() * 3600 + t.time.minute.to_i64() * 60 + t.time.second.to_i64()
+    let (early, late) = (offset_at(local - 86_400), offset_at(local + 86_400))
+    let second = local - late
+    if early != late && offset_at(local - early) != early && offset_at(second) == late { second } else { local - early }
+}
+
+/// Seconds east of UTC, `seconds` after 1970. Outside the years that a `Timestamp` holds, as at their edge.
+priv fn offset_at(seconds: i64) -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.zone_offset(std.time.Timestamp { ns: std.num.clamp(seconds, -9_223_372_036, 9_223_372_036) * SECOND }) ?? 0
+}

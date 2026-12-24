@@ -1,0 +1,134 @@
+/// `.trashinfo` files, and the names that trashed files take.
+namespace rip
+
+/// Which rules `Path=` follows. In the home trash it is absolute. In the trash of a mount it is relative to the
+/// mount point, and must not lead out of it.
+@derive(Copy, Eq)
+pub enum Scope { Home, Topdir }
+
+pub const SUFFIX: str = ".trashinfo"
+
+/// The `.trashinfo` of something trashed from `path`.
+pub fn write_note(scope: Scope, base: [u8], path: [u8], date: std.time.DateTime) -> std.bytes.Bytes {
+    let out = bytes_of("[Trash Info]\nPath=")
+    let relative: Option<[u8]> = if scope == .Topdir { below(base, path) } else { .None }
+    for c in if relative is .Some(rest) && rest.len() > 1 { rest[1..] } else { path } {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~' || c == '/'
+        if plain { out.push_byte(c) } else {
+            out.push_byte('%')
+            out.push_hex(c.to_u64(), 2, .Upper)
+        }
+    }
+    out.push_str("\nDeletionDate=")
+    push_time(mut out, date, 'T')
+    out.push_byte('\n')
+    out
+}
+
+/// Reads a `.trashinfo`: the original path, added to `out`, and the date. The first of each key counts, and
+/// only up to the next group.
+pub fn read_note(text: [u8], scope: Scope, base: [u8], mut out: std.bytes.Bytes) -> Option<(Span, std.time.DateTime)> {
+    let path: Option<Span> = .None
+    let date: Option<Span> = .None
+    let i: u64 = 0
+    while i < text.len() {
+        let start = i
+        i = std.bytes.find_byte(text, start, text.len(), '\n') + 1
+        let line = text[start..i - 1].trim_ascii_end()
+        let end = start + line.len()
+        if start == 0 {
+            if !line.eq(b"[Trash Info]") { return .None }
+        } else if line.starts_with(b"[") { break }
+        else if path is .None && line.starts_with(b"Path=") { path = .Some(Span { start: start + 5, end }) }
+        else if date is .None && line.starts_with(b"DeletionDate=") { date = .Some(Span { start: start + 13, end }) }
+    }
+    let (p, d) = (path?, date?)
+    let when = read_time(text[d.start..d.end])?
+    .Some((original(text[p.start..p.end], scope, base, mut out)?, when))
+}
+
+/// Decodes a `Path=` and adds the absolute path to `out`. Refuses `..`, and anything not below `base` in the trash of a mount.
+priv fn original(field: [u8], scope: Scope, base: [u8], mut out: std.bytes.Bytes) -> Option<Span> {
+    let raw = std.bytes.Bytes.with_capacity(field.len())
+    let i: u64 = 0
+    while i < field.len() {
+        let (high, low): (u8, u8) = if field[i] == '%' && i + 2 < field.len() { (hex_value(field[i + 1]), hex_value(field[i + 2])) } else { (16, 16) }
+        let coded = high < 16 && low < 16
+        raw.push_byte(if coded { high * 16 + low } else { field[i] })
+        i += if coded { 3 } else { 1 }
+    }
+    if raw.is_empty() || std.bytes.find_byte(raw, 0, raw.len(), 0) < raw.len() { return .None }
+    let start = out.len()
+    if raw.byte(0) != '/' && !base.eq(b"/") { out.push_bytes(base) }
+    let from: u64 = 0
+    while from < raw.len() {
+        let to = std.bytes.find_byte(raw, from, raw.len(), '/')
+        let part = raw.view_range(from, to)
+        from = to + 1
+        if part.is_empty() || part.eq(b".") { continue }
+        if part.eq(b"..") {
+            out.truncate(start)
+            return .None
+        }
+        out.push_byte('/')
+        out.push_bytes(part)
+    }
+    if out.len() == start { out.push_byte('/') }
+    let inside = scope == .Home || (below(base, out.view_range(start, out.len())) is .Some(rest) && !rest.is_empty())
+    if !inside {
+        out.truncate(start)
+        return .None
+    }
+    .Some(Span { start, end: out.len() })
+}
+
+/// The value of a hexadecimal digit, or 16.
+priv fn hex_value(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' }
+    else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+    else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+    else { 16 }
+}
+
+/// `name`, or `name~k` if `k` is not 0, cut so that `spare` more bytes still fit in a file name. A name in UTF-8
+/// is not cut inside a character.
+pub fn candidate(name: [u8], k: u64, spare: u64) -> std.bytes.Bytes {
+    let suffix = if k == 0 { "" } else { "~$k" }
+    let end = std.num.min(name.len(), 255 - spare - suffix.len())
+    if end < name.len() && std.bytes.is_valid_utf8(name) { while end > 0 && name[end] & 0xc0 == 0x80 { end -= 1 } }
+    let out = copy_of(name[..end])
+    out.push_str(suffix)
+    out
+}
+
+/// `path` without the slashes and `.` parts that it does not need.
+pub fn clean(path: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(path.len() + 1)
+    let from: u64 = 0
+    while from < path.len() {
+        let to = std.bytes.find_byte(path, from, path.len(), '/')
+        let part = path[from..to]
+        if !part.is_empty() && !part.eq(b".") {
+            if from > 0 || !out.is_empty() { out.push_byte('/') }
+            out.push_bytes(part)
+        }
+        from = to + 1
+    }
+    if out.is_empty() { out.push_byte(if path.starts_with(b"/") { '/' } else { '.' }) }
+    out
+}
+
+/// The parent of an absolute path, and its last part.
+pub fn split_last(path: [u8]) -> ([u8], [u8]) from { path } {
+    let cut = std.bytes.rfind_byte(path, '/') ?? 0
+    (if cut == 0 { path[..1] } else { path[..cut] }, path[cut + 1..])
+}
+
+/// Orders paths as their parts are ordered: a directory comes right before what is in it.
+pub fn compare_paths(a: [u8], b: [u8]) -> Ordering {
+    let n = std.bytes.common_prefix_len(a, b)
+    if n == a.len() || n == b.len() { return a.len().cmp(b.len()) }
+    if a[n] == '/' { return .Less }
+    if b[n] == '/' { return .Greater }
+    a[n].cmp(b[n])
+}

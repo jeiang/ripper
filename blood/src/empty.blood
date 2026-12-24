@@ -1,0 +1,99 @@
+/// `rip empty`: what goes, and asking first. docs/design.md §5.4 and §6.
+namespace rip
+
+/// Something that `empty` can delete.
+@derive(Copy)
+pub struct Candidate {
+    entry: u64
+    date: std.time.DateTime
+    /// Whether the date is that of a run of rip, which trashed all items that have it. The date of an orphan comes from another clock.
+    is_item: bool
+}
+
+/// Chooses from `cs`, which has the newest first: everything from the answer on goes, and the second answer is how big that is, if all of it was
+/// measured. Without a limit everything goes. Otherwise what is older than `cutoff` does, and what does not fit into `most` bytes with all that is
+/// newer. Items of one run stay or go together. Measures only as far as it needs to.
+pub fn choose_doomed(cs: [Candidate], cutoff: Option<std.time.DateTime>, most: Option<u64>, size: Candidate -> u64) -> (u64, Option<u64>) fails { Fault } {
+    let from = if cutoff is .None && most is .None { 0 } else { cs.len() }
+    if cutoff is .Some(cut) {
+        for k in 0..cs.len() {
+            if cs[k].date < cut {
+                from = k
+                break
+            }
+        }
+    }
+    let .Some(limit) = most else { return (from, .None) }
+    let sizes: Vec<u64> = []
+    let total: u64 = 0
+    while sizes.len() < cs.len() {
+        let first = sizes.len()
+        let run: u64 = 0
+        loop {
+            let s = size(cs[sizes.len()])
+            sizes.push(s)
+            run = run.saturating_add(s)
+            let next = sizes.len()
+            if next == cs.len() || !cs[first].is_item || !cs[next].is_item || cs[next].date != cs[first].date { break }
+        }
+        total = total.saturating_add(run)
+        if total > limit {
+            if first == 0 { fail .Why("the newest batch alone is ${human(run)} but --max-size is ${human(limit)}; nothing was deleted") }
+            from = std.num.min(from, first)
+            break
+        }
+    }
+    if sizes.len() < cs.len() { return (from, .None) }
+    let doomed: u64 = 0
+    for k in from..sizes.len() { doomed = doomed.saturating_add(sizes[k]) }
+    (from, .Some(doomed))
+}
+
+pub fn empty(c: Context, a: Args) -> bool needs { World } fails { Fault } {
+    let (owned, all) = load_all(c.mounts, c.uid, .Act)?
+    defer close_all(move owned)
+    let ts = owned.view_linear()
+    for w in all.warnings { warn(w) }
+    let cutoff: Option<std.time.DateTime> = if a.older_than is .Some(age) { .Some(before(std.sys.Clock.wall(), age)?) } else { .None }
+
+    let cs = [Candidate { entry: k, date: all.entries[k].date, is_item: all.entries[k].original is .Some(_) } for k in 0..all.entries.len()]
+    cs.sort_unstable_by { x, y =>
+        let (p, q) = (all.entries[x.entry], all.entries[y.entry])
+        if p.date != q.date { q.date.cmp(p.date) } else if p.trash != q.trash { p.trash.cmp(q.trash) } else { std.bytes.cmp(all.view(p.name), all.view(q.name)) }
+    }
+    // One that cannot be measured counts as empty. Deleting it will say why.
+    let (from, size) = choose_doomed(cs, cutoff, a.max_size) { d =>
+        let e = all.entries[d.entry]
+        if (try walk(at(ts[e.trash].files), all.view(e.name), .Measure)) is .Ok(w) { w.size } else { 0 }
+    }?
+
+    let doomed: Vec<Vec<u64>> = [[] for _ in 0..ts.len()]
+    let items: u64 = 0
+    for k in 0..cs.len() - from {
+        let d = cs[cs.len() - 1 - k]
+        doomed[all.entries[d.entry].trash].push(d.entry)
+        if d.is_item { items += 1 }
+    }
+    let count = cs.len() - from
+    if count > 0 && !a.has(.Yes) {
+        if !std.sys.Stdio.is_tty(0) { fail .Why("refusing to delete without confirmation (use -y)") }
+        let trashes: u64 = 0
+        for d in doomed { if !d.is_empty() { trashes += 1 } }
+        let how_big = if size is .Some(n) { " (${human(n)})" } else { "" }
+        if !confirm("permanently delete $items items and ${count - items} orphans from $trashes trash directories$how_big?", "-y")? { return true }
+    }
+
+    let deleted: u64 = 0
+    let ok = true
+    for t in 0..ts.len() {
+        let dangling = [k for k in 0..all.dangling.len() if all.dangling[k].trash == t]
+        let r = all.delete(ts[t], c.mounts, doomed[t], dangling, true)
+        deleted += r.deleted
+        for k in r.kept {
+            warn("could not delete ${escape(k.path)}: ${k.why}")
+            ok = false
+        }
+    }
+    warn("deleted $deleted items")
+    ok
+}

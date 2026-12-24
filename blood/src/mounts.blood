@@ -1,0 +1,223 @@
+/// `/proc/self/mountinfo`, and where a path of one mount is in another mount of the same filesystem.
+/// Every path here is absolute, without a trailing slash.
+namespace rip
+
+@derive(Copy)
+pub struct Mount {
+    id: u64
+    parent: u64
+    /// The filesystem, as `major:minor`. All subvolumes of a btrfs share it.
+    fs: u64
+    /// What the mount shows, as a path in its filesystem; on btrfs, from the top-level subvolume.
+    root: Span
+    point: Span
+    /// Whether this mount is read-only, whatever its filesystem is.
+    ro: bool
+    /// Whether it can hold a trash directory. Not one that mounts something when it is looked into, nor the kernel's own.
+    holds_files: bool
+    /// Where the mount point is: the filesystem of the parent mount, and the path in it.
+    under: Option<(u64, Span)>
+}
+
+pub struct Mounts { text: std.bytes.Bytes, all: Vec<Mount> }
+
+pub fn Mounts.read_own() -> Mounts needs { Os } fails { Fault } {
+    Mounts.parse(read_file(b"/proc/self/mountinfo")?)
+}
+
+/// Keeps the lines that parse.
+pub fn Mounts.parse(move text: std.bytes.Bytes) -> Mounts {
+    let ms = Mounts { text: move text, all: Vec.with_capacity(128) }
+    let i: u64 = 0
+    let len = ms.text.len()
+    while i < len {
+        let end = std.bytes.find_byte(ms.text, i, len, '\n')
+        if parse_line(mut ms.text, i, end) is .Some(m) { ms.all.push(m) }
+        i = end + 1
+    }
+    for k in 0..ms.all.len() {
+        let m = ms.all[k]
+        let .Some(up) = ms.by_id(m.parent) else { continue }
+        let .Some(path) = ms.inside(up, ms.path(m.point)) else { continue }
+        ms.all[k].under = .Some((up.fs, keep(mut ms.text, path)))
+    }
+    ms
+}
+
+pub fn Mounts.path(ms: Mounts, at: Span) -> [u8] from { ms } { at.of(ms.text) }
+
+pub fn Mounts.by_id(ms: Mounts, id: u64) -> Option<Mount> {
+    for m in ms.all { if m.id == id { return .Some(m) } }
+    .None
+}
+
+/// `id parent major:minor root point options [optional...] - type source options`. Decodes `root` and `point`
+/// in place, since that only makes them shorter.
+priv fn parse_line(mut text: std.bytes.Bytes, from: u64, end: u64) -> Option<Mount> {
+    let i = from
+    let id = number(text, mut i, end, ' ')?
+    let parent = number(text, mut i, end, ' ')?
+    let major = number(text, mut i, end, ':')?
+    let minor = number(text, mut i, end, ' ')?
+    let root = field(text, mut i, end)?
+    let point = field(text, mut i, end)?
+    let options = field(text, mut i, end)?
+    while !field(text, mut i, end)?.of(text).eq(b"-") {}
+    let kind = field(text, mut i, end)?
+    Option.Some(Mount {
+        id, parent, fs: (major << 32) | minor
+        ro: has_option(options.of(text), b"ro"), holds_files: !is_kernel_fs(kind.of(text))
+        root: decode_path(mut text, root), point: decode_path(mut text, point), under: .None
+    })
+}
+
+priv fn number(text: std.bytes.Bytes, mut i: u64, end: u64, after: u8) -> Option<u64> {
+    if i >= end || text.byte(i) < '0' || text.byte(i) > '9' { return .None }
+    let n = (try std.bytes.parse_u64(text.view_range(0, end), 10, mut i)).ok()?
+    if i >= end || text.byte(i) != after { return .None }
+    i += 1
+    .Some(n)
+}
+
+/// The field at `i`, up to a space or the end of the line.
+priv fn field(text: std.bytes.Bytes, mut i: u64, end: u64) -> Option<Span> {
+    if i >= end { return .None }
+    let start = i
+    let stop = std.bytes.find_byte(text, i, end, ' ')
+    i = stop + 1
+    .Some(Span { start, end: stop })
+}
+
+priv fn has_option(options: [u8], name: [u8]) -> bool {
+    let i: u64 = 0
+    while i < options.len() {
+        let end = std.bytes.find_byte(options, i, options.len(), ',')
+        if options[i..end].eq(name) { return true }
+        i = end + 1
+    }
+    false
+}
+
+/// `autofs` would mount something, and nobody can make a directory in the others.
+priv fn is_kernel_fs(kind: [u8]) -> bool {
+    let kinds: [str; 17] = [
+        "autofs", "proc", "sysfs", "devpts", "securityfs", "cgroup", "cgroup2", "pstore", "efivarfs", "bpf", "debugfs", "tracefs"
+        "configfs", "fusectl", "mqueue", "binfmt_misc", "nsfs"
+    ]
+    kinds.any { k => kind.eq(k) }
+}
+
+/// Undoes the kernel's `\040` for a space and its kind, and drops slashes that a path does not need.
+priv fn decode_path(mut text: std.bytes.Bytes, at: Span) -> Span {
+    let (i, to) = (at.start, at.start)
+    while i < at.end {
+        let c = text.byte(i)
+        let code: u32 = 0
+        let octal = c == '\\' && i + 4 <= at.end && (for k in 1..4u64 {
+            let d = text.byte(i + k)
+            if d < '0' || d > '7' { break false }
+            code = code * 8 + (d - '0').to_u32()
+        } else { true })
+        if octal { c = code.to_u8() }
+        i += if octal { 4 } else { 1 }
+        if c == '/' && to > at.start && text.byte(to - 1) == '/' { continue }
+        text.set(to, c)
+        to += 1
+    }
+    if to > at.start + 1 && text.byte(to - 1) == '/' { to -= 1 }
+    Span { start: at.start, end: to }
+}
+
+/// What is left of `path` below `dir`: nothing, or something that starts with a slash. `.None` if it is elsewhere.
+pub fn below(dir: [u8], path: [u8]) -> Option<[u8]> from { path } {
+    if dir.eq(b"/") { return if path.eq(b"/") { .Some(path[1..]) } else if path.starts_with(dir) { .Some(path) } else { .None } }
+    if !path.starts_with(dir) || (path.len() > dir.len() && path[dir.len()] != '/') { return .None }
+    .Some(path[dir.len()..])
+}
+
+pub fn is_below(dir: [u8], path: [u8]) -> bool { below(dir, path) is .Some(_) }
+
+/// `dir` and what `below` left.
+pub fn glue(dir: [u8], rest: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + rest.len() + 1)
+    if !dir.eq(b"/") || rest.is_empty() { out.push_bytes(dir) }
+    out.push_bytes(rest)
+    out
+}
+
+pub fn join(dir: [u8], name: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(dir.len() + name.len() + 12)
+    if !dir.eq(b"/") { out.push_bytes(dir) }
+    out.push_byte('/')
+    out.push_bytes(name)
+    out
+}
+
+/// `path`, which is in mount `m`, as a path in its filesystem.
+pub fn Mounts.inside(ms: Mounts, m: Mount, path: [u8]) -> Option<std.bytes.Bytes> {
+    .Some(glue(ms.path(m.root), below(ms.path(m.point), path)?))
+}
+
+/// `path`, which is in mount `own`, as mount `via` of the same filesystem shows it, if it does.
+pub fn Mounts.through(ms: Mounts, own: Mount, via: Mount, path: [u8]) -> Option<std.bytes.Bytes> {
+    let there = ms.inside(own, path)?
+    .Some(glue(ms.path(via.point), below(ms.path(via.root), there)?))
+}
+
+/// Why `path`, in mount `own`, must not move, if there is a reason. Compares paths in the filesystem, so it
+/// also holds for a directory that other mounts show elsewhere.
+pub fn Mounts.conflict(ms: Mounts, own: Mount, path: [u8], is_root: bool) -> Option<str> {
+    if is_root || path.eq(ms.path(own.point)) { return .Some("is a mount point") }
+    let there = ms.inside(own, path)?
+    for m in ms.all {
+        if m.fs == own.fs && m.id != own.id && is_below(there, ms.path(m.root)) { return .Some("is mounted at ${escape(ms.path(m.point))}") }
+    }
+    for m in ms.all {
+        if m.under is .Some((fs, up)) && fs == own.fs && is_below(there, ms.path(up)) {
+            return .Some("contains the mount point ${escape(ms.path(m.point))}")
+        }
+    }
+    .None
+}
+
+/// Two directories, opened through one mount.
+pub linear struct Route { from: std.os.Fd, to: std.os.Fd }
+
+pub fn Route.close(move r: Route) needs { Os } {
+    let Route { from, to } = move r
+    Os.close(move from)
+    Os.close(move to)
+}
+
+pub fn close_route(move r: Option<Route>) needs { Os } { if move r is .Some(route) { route.close() } }
+
+/// Opens directories `a` and `b` through one mount that shows both: a rename between two mounts fails, even
+/// when they show the same filesystem. What was opened is checked, since another mount can cover the
+/// path. A read-only mount is passed over; it is not a way around itself either.
+pub fn Mounts.route(ms: Mounts, a: [u8], a_is: Meta, b: [u8], b_is: Meta) -> Option<Route> needs { Os } fails { Fault } {
+    let (.Some(am), .Some(bm)) = (ms.by_id(a_is.mnt), ms.by_id(b_is.mnt)) else { return .None }
+    if am.fs != bm.fs { return .None }
+    if ms.try_route(am, am, a, a_is, bm, b, b_is)? is .Some(r) { return .Some(move r) }
+    for via in ms.all {
+        if via.fs != am.fs || via.id == am.id { continue }
+        if ms.try_route(via, am, a, a_is, bm, b, b_is)? is .Some(r) { return .Some(move r) }
+    }
+    .None
+}
+
+priv fn Mounts.try_route(ms: Mounts, via: Mount, am: Mount, a: [u8], a_is: Meta, bm: Mount, b: [u8], b_is: Meta) -> Option<Route> needs { Os } fails { Fault } {
+    if via.ro { return .None }
+    let .Some(pa) = ms.through(am, via, a) else { return .None }
+    let .Some(pb) = ms.through(bm, via, b) else { return .None }
+    let from = Os.open(.Cwd, pa, .Pin) catch { _ => return .None }
+    let to = Os.open(.Cwd, pb, .Pin) catch { _ => {
+        Os.close(move from)
+        return .None
+    } }
+    let r = Route { from: move from, to: move to }
+    errdefer r.close()
+    let (x, y) = (Os.stat_open(at(r.from))?, Os.stat_open(at(r.to))?)
+    if x.file == a_is.file && y.file == b_is.file && x.mnt == via.id && y.mnt == via.id { return .Some(move r) }
+    r.close()
+    .None
+}

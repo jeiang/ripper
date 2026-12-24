@@ -1,0 +1,560 @@
+/// Trash directories: finding them, reading them, taking names in them, and deleting for good.
+namespace rip
+
+pub linear struct Trash {
+    scope: Scope
+    /// Where it was found. Links to the home trash are followed.
+    path: std.bytes.Bytes
+    /// What a relative `Path=` starts from: `$$XDG_DATA_HOME` for the home trash, and otherwise the mount point.
+    base: std.bytes.Bytes
+    dir: std.os.Fd
+    files: std.os.Fd
+    info: std.os.Fd
+    is: Meta
+    files_are: Meta
+}
+
+pub fn Trash.close(move t: Trash) needs { Os } {
+    let Trash { dir, files, info, .. } = move t
+    Os.close(move dir)
+    Os.close(move files)
+    Os.close(move info)
+}
+
+pub fn close_all(move ts: Vec<Trash>) needs { Os } { ts.drain_with { move t => t.close() } }
+
+/// Whether `e` only means that there is no trash directory for this user.
+priv fn means_none(e: Fault) -> bool { e.is(std.os.ENOENT) || e.is(std.os.EACCES) || e.is(std.os.ENOTDIR) || e.is(std.os.ELOOP) }
+
+/// `$$XDG_DATA_HOME/Trash`, or `~/.local/share/Trash` if that is not set to an absolute path.
+pub fn home_trash_path() -> std.bytes.Bytes needs { std.sys.Env } fails { Fault } {
+    if absolute_var("XDG_DATA_HOME") is .Some(data) { return join(data, b"Trash") }
+    join(home_dir()?, b".local/share/Trash")
+}
+
+/// The value of `name`, if it is an absolute path.
+pub fn absolute_var(name: str) -> Option<std.bytes.Bytes> needs { std.sys.Env } {
+    let value = std.sys.Env.var_bytes(name)?
+    if value.is_empty() || value.byte(0) != '/' { return .None }
+    .Some(clean(value))
+}
+
+pub fn home_dir() -> std.bytes.Bytes needs { std.sys.Env } fails { Fault } {
+    let value = std.sys.Env.var_bytes("HOME") ?? std.bytes.Bytes.new()
+    if value.is_empty() { fail .Why("HOME is not set") }
+    if value.byte(0) != '/' { fail .Why("HOME is not an absolute path") }
+    clean(value)
+}
+
+/// Opens the home trash at `path`, which may be a link to it. Makes it if `create`. `.None` if there is none.
+pub fn open_home(path: [u8], create: bool, uid: u32) -> Option<Trash> needs { Os } fails { Fault } {
+    if create { make_home(path)? }
+    let dir = Os.open_below(.Cwd, path, false) catch { e => { if means_none(e) { return .None } else { fail e } } }
+    let real = Os.read_link(fd_link(at(dir))) catch { e => {
+        Os.close(move dir)
+        fail e
+    } }
+    // The parent of the path as it was given: where a link leads to does not change what `Path=` means.
+    let (base, _) = split_last(path)
+    // Its parent can be in place before anything is trashed, so without files/ and info/ it is just new.
+    finish_open(move dir, .Home, move real, copy_of(base), uid, true)?
+}
+
+priv fn make_home(path: [u8]) needs { Os } fails { Fault } {
+    let (parent, _) = split_last(path)
+    make_parents(parent)?
+    make_dir(.Cwd, path, 0o700)?
+    let dir = Os.open_below(.Cwd, path, false)?
+    defer Os.close(move dir)
+    make_dir(at(dir), b"files", 0o700)?
+    make_dir(at(dir), b"info", 0o700)?
+}
+
+/// Makes a directory, unless something has the name.
+pub fn make_dir(dir: At, name: [u8], mode: u32) needs { Os } fails { Fault } {
+    try { Os.mkdir(dir, name, mode)? } catch { e => if !e.is(std.os.EEXIST) { fail e } }
+}
+
+/// `mkdir -p`.
+priv fn make_parents(path: [u8]) needs { Os } fails { Fault } {
+    let code = try make_dir(.Cwd, path, 0o777)
+    if code is .Err(e) {
+        if !e.is(std.os.ENOENT) || path.len() < 2 { fail e }
+        let (parent, _) = split_last(path)
+        make_parents(parent)?
+        make_dir(.Cwd, path, 0o777)?
+    }
+}
+
+/// Opens the trash of a mount: `$$topdir/.Trash/$$uid` or `$$topdir/.Trash-$$uid`.
+priv fn open_topdir(path: [u8], base: [u8], uid: u32) -> Option<Trash> needs { Os } fails { Fault } {
+    let dir = Os.open(.Cwd, path, .Dir) catch { e => { if means_none(e) { return .None } else { fail e } } }
+    finish_open(move dir, .Topdir, copy_of(path), copy_of(base), uid, false)?
+}
+
+/// Opens `files/` and `info/` in `dir`, never through a link: a `files` that led to a home directory would have it
+/// emptied. Both must be there, and on the mount of `dir`. `.None` if another user owns it, or if both
+/// are missing and `may_be_new`. Just one that is missing is damage, which may hide what was trashed.
+priv fn finish_open(move dir: std.os.Fd, scope: Scope, move path: std.bytes.Bytes, move base: std.bytes.Bytes, uid: u32, may_be_new: bool) -> Option<Trash>
+    needs { Os } fails { Fault }
+{
+    errdefer Os.close(move dir)
+    let is = Os.stat_open(at(dir))?
+    if is.uid != uid {
+        Os.close(move dir)
+        return .None
+    }
+    let files = Os.open(at(dir), b"files", .Dir) catch { e => {
+        if !e.is(std.os.ENOENT) { fail e }
+        if !(may_be_new && (try Os.stat(at(dir), b"info")) is .Err(gone) && gone.is(std.os.ENOENT)) { fail .Why("its files/ subdirectory is missing") }
+        Os.close(move dir)
+        return .None
+    } }
+    errdefer Os.close(move files)
+    let info = Os.open(at(dir), b"info", .Dir) catch { e => fail if e.is(std.os.ENOENT) { Fault.Why("its info/ subdirectory is missing") } else { e } }
+    errdefer Os.close(move info)
+    let files_are = Os.stat_open(at(files))?
+    if files_are.mnt != is.mnt || Os.stat_open(at(info))?.mnt != is.mnt { fail .Why("its files/ or info/ subdirectory is on another mount") }
+    .Some(Trash { scope, path: move path, base: move base, dir: move dir, files: move files, info: move info, is, files_are })
+}
+
+/// The home trash, if there is one, and then those of every mount. The same directory can show up at several places; the first counts.
+pub fn discover(move home: Option<Trash>, ms: Mounts, uid: u32, mut warnings: Vec<str>) -> Vec<Trash> needs { Os } {
+    let out: Vec<Trash> = Vec.new_linear<Trash>()
+    if move home is .Some(t) { out.push_linear(move t) }
+    let (own, shared) = (".Trash-$uid", "$uid")
+    for m in ms.all {
+        if !m.holds_files { continue }
+        let point = ms.path(m.point)
+        let admin = join(point, b".Trash")
+        if (try Os.stat(.Cwd, admin)) is .Ok(a) && a.is_dir() && a.is_sticky() { find_at(join(admin, shared), point, uid, mut out, mut warnings) }
+        find_at(join(point, own), point, uid, mut out, mut warnings)
+    }
+    out
+}
+
+priv fn find_at(path: [u8], base: [u8], uid: u32, mut out: Vec<Trash>, mut warnings: Vec<str>) needs { Os } {
+    let found = open_topdir(path, base, uid) catch { e => {
+        warnings.push("skipping ${std.text.from_utf8_lossy(path)}: $e")
+        return
+    } }
+    let .Some(t) = move found else { return }
+    for have in out.view_linear() {
+        if have.is.file == t.is.file {
+            t.close()
+            return
+        }
+    }
+    out.push_linear(move t)
+}
+
+/// A `.trashinfo` as it was read: which file it was, and its text. The text is empty if it could not be a `.trashinfo`.
+@derive(Copy)
+pub struct Note { file: FileId, text: Span }
+
+/// Something in `files/`: an item, or an orphan if no `.trashinfo` that makes sense goes with it.
+@derive(Copy)
+pub struct Entry {
+    trash: u64
+    name: Span
+    /// Where an item was.
+    original: Option<Span>
+    /// When an item was trashed. For an orphan, its ctime.
+    date: std.time.DateTime
+    file: FileId
+    note: Option<Note>
+}
+
+/// A `.trashinfo` that nothing in `files/` goes with.
+@derive(Copy)
+pub struct Dangling { trash: u64, name: Span, note: FileId }
+
+pub struct Contents {
+    /// All names and paths, which the spans point into.
+    text: std.bytes.Bytes
+    /// The `.trashinfo` texts, if they are for acting on.
+    notes: std.bytes.Bytes
+    entries: Vec<Entry>
+    dangling: Vec<Dangling>
+    warnings: Vec<str>
+}
+
+pub fn Contents.new() -> Contents { Contents { text: std.bytes.Bytes.new(), notes: std.bytes.Bytes.new(), entries: [], dangling: [], warnings: [] } }
+
+pub fn Contents.view(c: Contents, at: Span) -> [u8] from { c } { at.of(c.text) }
+
+/// What the contents are for.
+@derive(Copy)
+pub enum Reading {
+    /// To show the items. Leaves out orphans, and which file anything is.
+    Show
+    /// To restore or delete.
+    Act
+}
+
+/// Every trash directory, and what is in them.
+pub fn load_all(ms: Mounts, uid: u32, reading: Reading) -> (Vec<Trash>, Contents) needs { World } fails { Fault } {
+    let path = home_trash_path()?
+    let c = Contents.new()
+    let home = open_home(path, false, uid) catch { e => {
+        c.warnings.push("skipping ${std.text.from_utf8_lossy(path)}: $e")
+        .None
+    } }
+    let ts = discover(move home, ms, uid, mut c.warnings)
+    c.load(ts.view_linear(), reading)
+    (move ts, move c)
+}
+
+pub fn Contents.load(mut c: Contents, ts: [Trash], reading: Reading) needs { Os, std.sys.Clock } {
+    for k in 0..ts.len() { c.load_one(k, ts[k], reading) }
+}
+
+/// Matches the names in `info/` with those in `files/`, both in order.
+priv fn Contents.load_one(mut c: Contents, k: u64, t: Trash, reading: Reading) needs { Os, std.sys.Clock } {
+    let (notes, files) = (Names.new(), Names.new())
+    let shown = std.text.from_utf8_lossy(t.path)
+    if (try notes.read(at(t.info))) is .Err(e) {
+        c.warnings.push("$shown: reading info/: $e")
+        notes.cut(0, 0)
+    }
+    let listed = try files.read(at(t.files))
+    if listed is .Err(e) {
+        c.warnings.push("$shown: reading files/: $e")
+        files.cut(0, 0)
+    }
+    // Without its suffix, a name in info/ sorts as the one in files/. The suffix stays in the text after it.
+    let kept: u64 = 0
+    for i in 0..notes.all.len() {
+        let n = notes.all[i]
+        if !notes.view(n).ends_with(SUFFIX) { continue }
+        notes.all[kept] = NameAt { from: n.from, len: n.len - SUFFIX.len().to_u16(), kind: n.kind }
+        kept += 1
+    }
+    notes.all.truncate(kept)
+    notes.sort(0)
+    files.sort(0)
+    let j: u64 = 0
+    for i in 0..notes.all.len() {
+        let name = notes.view(notes.all[i])
+        while j < files.all.len() && std.bytes.cmp(files.view(files.all[j]), name) is .Less {
+            c.add_orphan(k, t, files.view(files.all[j]), reading)
+            j += 1
+        }
+        let found = j < files.all.len() && files.view(files.all[j]).eq(name)
+        if found { j += 1 }
+        c.load_note(k, t, name, if listed is .Err(_) { .Unknown } else if found { .Yes } else { .No }, reading, shown)
+    }
+    while j < files.all.len() {
+        c.add_orphan(k, t, files.view(files.all[j]), reading)
+        j += 1
+    }
+}
+
+/// Whether `info/` can hold a `.trashinfo` for a name that `files/` cannot have: `...trashinfo` would be for `..`,
+/// which is the trash directory itself.
+priv fn is_impossible(name: [u8]) -> bool { name.is_empty() || name.eq(b".") || name.eq(b"..") }
+
+priv fn Contents.add_orphan(mut c: Contents, k: u64, t: Trash, name: [u8], reading: Reading) needs { Os, std.sys.Clock } {
+    if reading is .Show { return }
+    if (try Os.stat(at(t.files), name)) is .Ok(m) {
+        c.entries.push(Entry { trash: k, name: keep(mut c.text, name), original: .None, date: local_time(m.ctime), file: m.file, note: .None })
+    }
+}
+
+/// Whether `files/` has a name, from listing it.
+@derive(Copy)
+priv enum Listed { Yes, No, Unknown }
+
+/// Decides what `NAME.trashinfo` makes of `files/NAME`: an item, or an orphan if it cannot be read or makes no sense.
+/// It is dangling if there is no `files/NAME`, whatever it says.
+priv fn Contents.load_note(mut c: Contents, k: u64, t: Trash, name: [u8], listed: Listed, reading: Reading, shown: str) needs { Os, std.sys.Clock } {
+    let impossible = is_impossible(name)
+    if impossible { c.warnings.push("$shown: ${escape(name)}: malformed .trashinfo") }
+    let is: Option<Meta> = .None
+    let gone = listed is .No
+    if !gone && !impossible && (reading is .Act || listed is .Unknown) {
+        match (try Os.stat(at(t.files), name)) {
+            .Ok(m) => is = .Some(m)
+            .Err(e) => if e.is(std.os.ENOENT) { gone = true } else { return }
+        }
+    }
+    if impossible || gone {
+        if reading is .Act && (try Os.stat(at(t.info), note_name(name))) is .Ok(m) { c.dangling.push(Dangling { trash: k, name: keep(mut c.text, name), note: m.file }) }
+        return
+    }
+    let note = read_note_file(t, name, reading, mut c.notes)
+    let made: Option<(Span, std.time.DateTime)> = if note is .Some(n) { read_note(n.text.of(c.notes), t.scope, t.base, mut c.text) } else { .None }
+    if made is .None { c.warnings.push("$shown: ${escape(name)}: malformed .trashinfo") }
+    if reading is .Show {
+        c.notes.clear()
+        if made is .Some((path, date)) { c.entries.push(Entry { trash: k, name: path, original: .Some(path), date, file: FileId { dev: 0, ino: 0 }, note }) }
+        return
+    }
+    let .Some(m) = is else { return }
+    // One that cannot be opened, such as a link, is known by its inode, or nothing could ever delete it.
+    if note is .None {
+        let Result.Ok(i) = try Os.stat(at(t.info), note_name(name)) else { return }
+        note = .Some(Note { file: i.file, text: Span { start: 0, end: 0 } })
+    }
+    let (original, date): (Option<Span>, std.time.DateTime) = match made {
+        .Some((path, date)) => (.Some(path), date)
+        .None => (.None, local_time(m.ctime))
+    }
+    c.entries.push(Entry { trash: k, name: keep(mut c.text, name), original, date, file: m.file, note })
+}
+
+priv fn note_name(name: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(name.len() + SUFFIX.len())
+    out.push_bytes(name)
+    out.push_str(SUFFIX)
+    out
+}
+
+/// Nothing honest writes a longer `.trashinfo`.
+priv const NOTE_MAX: u64 = 65536
+/// Longer than almost every `.trashinfo`.
+priv const NOTE_CHUNK: u64 = 4096
+
+/// Reads `NAME.trashinfo` onto the end of `text`. The text is empty if it is not a file or too long, however long the
+/// file gets meanwhile. `.None` if it cannot be opened.
+pub fn read_note_file(t: Trash, name: [u8], reading: Reading, mut text: std.bytes.Bytes) -> Option<Note> needs { Os } {
+    let fd = Os.open(at(t.info), note_name(name), .Note) catch { _ => return .None }
+    defer Os.close(move fd)
+    let start = text.len()
+    let file = FileId { dev: 0, ino: 0 }
+    let size: u64 = 0
+    if reading is .Act {
+        let m = Os.stat_open(at(fd)) catch { _ => return .None }
+        file = m.file
+        size = m.size
+        if !m.is_file() || size > NOTE_MAX { return .Some(Note { file, text: Span { start, end: start } }) }
+    }
+    loop {
+        let got = Os.read(at(fd), mut text, NOTE_CHUNK) catch { _ => {
+            text.truncate(start)
+            if reading is .Act { return .None }
+            0
+        } }
+        let have = text.len() - start
+        if have > NOTE_MAX { text.truncate(start) }
+        // To show it, a short read is taken for the end, which it is on all but some network filesystems.
+        if got == 0 || have > NOTE_MAX || (if reading is .Act { have == size } else { got < NOTE_CHUNK }) { break }
+    }
+    .Some(Note { file, text: Span { start, end: text.len() } })
+}
+
+/// Whether `NAME.trashinfo` is still the file it was, with the text it had. A name that was freed may be used again.
+pub fn Contents.note_is_same(c: Contents, t: Trash, name: [u8], note: Note) -> bool needs { Os } {
+    let now = std.bytes.Bytes.new()
+    read_note_file(t, name, .Act, mut now) is .Some(n) && n.file == note.file && now.view_of().eq(note.text.of(c.notes))
+}
+
+/// Whether both files of `e` are still what they were when they were read.
+pub fn Contents.still_same(c: Contents, t: Trash, e: Entry) -> bool needs { Os } {
+    let name = c.view(e.name)
+    if !((try Os.stat(at(t.files), name)) is .Ok(m) && m.file == e.file) { return false }
+    let info = try Os.stat(at(t.info), note_name(name))
+    let .Some(note) = e.note else { return info is .Err(gone) && gone.is(std.os.ENOENT) }
+    if c.note_is_same(t, name, note) { return true }
+    if note.text.start != note.text.end || !(info is .Ok(i) && i.file == note.file) { return false }
+    // It could not be opened before, and still cannot.
+    let fd = Os.open(at(t.info), note_name(name), .Note) catch { _ => return true }
+    Os.close(move fd)
+    false
+}
+
+pub fn unlink_note(t: Trash, name: [u8]) needs { Os } { let _ = try Os.unlink(at(t.info), note_name(name)) }
+
+/// Holds off others that would change the trash directory: `LOCK_SH` for adding and taking out, and `LOCK_EX` for
+/// deleting. Goes on without where the filesystem has no locks.
+pub fn Trash.lock(t: Trash, kind: i32) needs { Os, std.sys.Stdio } fails { Fault } {
+    let first = try Os.flock(at(t.dir), kind | std.os.LOCK_NB)
+    let .Err(e) = first else { return }
+    if e.is(std.os.EAGAIN) {
+        std.sys.Stdio.eprintln("rip: waiting for another rip")
+        let .Err(late) = try Os.flock(at(t.dir), kind) else { return }
+        e = late
+    }
+    if !e.is(std.os.ENOSYS) && !e.is(std.os.ENOTSUP) && !e.is(std.os.EINVAL) { fail e }
+}
+
+pub fn Trash.unlock(t: Trash) needs { Os } { let _ = try Os.flock(at(t.dir), std.os.LOCK_UN) }
+
+/// Renames without ever replacing anything. FUSE filesystems without `renameat2` answer `EINVAL`: then this looks
+/// first. Nobody else should want the name, which rip chose or reserved.
+pub fn rename_fresh(from: At, name: [u8], to: At, new: [u8]) needs { Os } fails { Fault } {
+    let .Err(e) = try Os.rename(from, name, to, new, true) else { return }
+    if !e.is(std.os.EINVAL) { fail e }
+    match (try Os.stat(to, new)) {
+        .Ok(_) => fail .Os(std.os.EEXIST)
+        .Err(gone) => if !gone.is(std.os.ENOENT) { fail gone }
+    }
+    Os.rename(from, name, to, new, false)?
+}
+
+/// The most names to try before giving up.
+priv const TRIES: u64 = 100_000
+
+/// Moves `from/name` to `files/` of `t`, which is also open as `to`, as `wanted` or that name with a number. Its `.trashinfo`, with
+/// `text`, is there first, and goes again if the move fails. Answers the name.
+pub fn Trash.take_in(t: Trash, from: At, name: [u8], to: At, wanted: [u8], text: [u8]) -> std.bytes.Bytes needs { Os } fails { Fault } {
+    for k in 0..TRIES {
+        let taken = candidate(wanted, k, SUFFIX.len())
+        match (try Os.stat(at(t.files), taken)) {
+            .Ok(_) => continue
+            .Err(e) => if !e.is(std.os.ENOENT) { fail e }
+        }
+        let note = Os.open(at(t.info), note_name(taken), .NewNote) catch { e => { if e.is(std.os.EEXIST) { continue } else { fail e } } }
+        let written = try Os.write(at(note), text)
+        Os.close(move note)
+        let moved = if written is .Ok(_) { try rename_fresh(from, name, to, taken) } else { written }
+        let .Err(e) = moved else { return taken }
+        unlink_note(t, taken)
+        // Something took the name after the look.
+        if !e.is(std.os.EEXIST) { fail e }
+    }
+    fail .Why("$TRIES trashed items already use this name")
+}
+
+priv const STAGING: str = ".rip-staging"
+
+/// Opens the directory for copies that are not finished and entries that are being deleted. Makes it if `create`.
+pub fn Trash.staging(t: Trash, create: bool) -> Option<std.os.Fd> needs { Os } fails { Fault } {
+    if create { make_dir(at(t.dir), STAGING, 0o700)? }
+    let fd = Os.open(at(t.dir), STAGING, .Dir) catch { e => { if !create && e.is(std.os.ENOENT) { return .None } else { fail e } } }
+    errdefer Os.close(move fd)
+    let m = Os.stat_open(at(fd))?
+    if m.uid != Os.uid() { fail .Why(".rip-staging is not owned by the current user") }
+    if m.mnt != t.is.mnt { fail .Why(".rip-staging is not on the trash's own mount") }
+    .Some(move fd)
+}
+
+/// Opens the mount point that the paths in the trash of a mount start from.
+pub fn Trash.open_base(t: Trash) -> std.os.Fd needs { Os } fails { Fault } {
+    let fd = Os.open(.Cwd, t.base, .Pin)?
+    errdefer Os.close(move fd)
+    if Os.stat_open(at(fd))?.file.dev != t.is.file.dev { fail .Why("its topdir is on another subvolume") }
+    move fd
+}
+
+/// Why `files/NAME`, which is `m`, must not move: something may have been mounted on it since it was trashed.
+priv fn conflict_in(t: Trash, ms: Mounts, files: [u8], name: [u8], m: Meta) -> Option<str> {
+    ms.conflict(ms.by_id(t.is.mnt)?, join(files, name), m.is_mount_root())
+}
+
+/// Moves `from/name` to the staging directory, under a name that says it is going. `next` counts on over a whole batch, or each
+/// entry would try the names of all before it.
+priv fn bury(from: At, name: [u8], staging: At, mut next: u64) -> std.bytes.Bytes needs { Os } fails { Fault } {
+    let pid = Os.pid()
+    for _ in 0..1_000_000u64 {
+        let tomb = bytes_of("del.$pid.$next")
+        next += 1
+        let .Err(e) = try rename_fresh(from, name, staging, tomb) else { return tomb }
+        if !e.is(std.os.EEXIST) { fail e }
+    }
+    fail .Why("could not create a tombstone name")
+}
+
+/// Moving a directory changes its `..`, which takes permission to write it.
+priv fn make_movable(dir: At, name: [u8], m: Meta) needs { Os } {
+    if m.is_dir() && m.mode & 0o200 == 0 && m.uid == Os.uid() { let _ = try add_mode(dir, name, m, 0o200) }
+}
+
+/// Deletes the entry `name`, which rip itself made or has just restored a copy of, as long as it is still `file` with `note`. The
+/// caller holds the lock, which other puts and restores share, so the name may have a new owner: then that is put back.
+pub fn Contents.discard_entry(c: Contents, t: Trash, ms: Mounts, name: [u8], file: FileId, note: Note) needs { Os } fails { Fault } {
+    let m = Os.stat(at(t.files), name)?
+    if conflict_in(t, ms, Os.read_link(fd_link(at(t.files)))?, name, m) is .Some(why) { fail .Why("cannot remove the trash copy: it $why") }
+    let .Some(staging) = t.staging(true)? else { return }
+    defer Os.close(move staging)
+    make_movable(at(t.files), name, m)
+    let next: u64 = 0
+    let tomb = bury(at(t.files), name, at(staging), mut next)?
+    if !((try Os.stat(at(staging), tomb)) is .Ok(now) && now.file == file) {
+        let _ = try rename_fresh(at(staging), tomb, at(t.files), name)
+        fail .Why("the trash entry changed identity; leaving it in place")
+    }
+    if c.note_is_same(t, name, note) { unlink_note(t, name) }
+    let left = discard(at(staging), tomb, t.is.mnt).kept.len()
+    if left > 0 { fail .Why("could not fully remove the discarded copy ($left entries kept)") }
+}
+
+pub struct Report { deleted: u64 = 0, kept: Vec<Kept> = [] }
+
+priv fn Report.keep(mut r: Report, path: [u8], why: str) { r.kept.push(Kept { path: copy_of(path), why: why.clone() }) }
+
+/// Deletes entries and dangling `.trashinfo` files of `t` for good, and if `tidy`, what a crash left in its staging directory. The lock is only held
+/// while they move out of the way, so that a put does not wait for a big tree, and nobody can restore half of one.
+pub fn Contents.delete(c: Contents, t: Trash, ms: Mounts, entries: [u64], dangling: [u64], tidy: bool) -> Report needs { Os, std.sys.Stdio } {
+    let r = Report {}
+    // A read-only trash that has nothing to delete must not fail for want of a directory.
+    let create = entries.len() + dangling.len() > 0
+    if !create && !tidy { return r }
+    let opened = t.staging(create) catch { e => {
+        r.keep(t.path, "$e")
+        return r
+    } }
+    let .Some(staging) = move opened else { return r }
+    defer Os.close(move staging)
+    let tombs: Vec<std.bytes.Bytes> = []
+    if (try t.lock(std.os.LOCK_EX)) is .Err(e) {
+        r.keep(t.path, "$e")
+        return r
+    }
+    let next: u64 = 0
+    let files = Os.read_link(fd_link(at(t.files))) ?? t.path.clone()
+    // Before anything else is put there. Nothing else uses the staging directory while this holds the lock.
+    if tidy { bury_leftovers(at(staging), mut next, mut tombs) }
+    for i in entries { c.bury_entry(t, ms, files, c.entries[i], at(staging), mut next, mut tombs, mut r) }
+    for i in dangling { c.delete_dangling(t, c.dangling[i], mut r) }
+    t.unlock()
+    for tomb in tombs {
+        let gone = discard(at(staging), tomb, t.is.mnt)
+        r.kept.append_move(move gone.kept)
+    }
+    r
+}
+
+priv fn Contents.bury_entry(c: Contents, t: Trash, ms: Mounts, files: [u8], e: Entry, staging: At, mut next: u64, mut tombs: Vec<std.bytes.Bytes>, mut r: Report) needs { Os } {
+    let name = c.view(e.name)
+    if !c.still_same(t, e) {
+        r.keep(name, "changed since it was listed")
+        return
+    }
+    let m = Os.stat(at(t.files), name) catch { why => {
+        r.keep(name, "$why")
+        return
+    } }
+    if conflict_in(t, ms, files, name, m) is .Some(why) {
+        r.keep(name, why)
+        return
+    }
+    make_movable(at(t.files), name, m)
+    let tomb = bury(at(t.files), name, staging, mut next) catch { why => {
+        r.keep(name, "$why")
+        return
+    } }
+    tombs.push(move tomb)
+    if e.note is .Some(_) { unlink_note(t, name) }
+    r.deleted += 1
+}
+
+/// Deletes a `.trashinfo`, unless a put has just finished or someone else dealt with it.
+priv fn Contents.delete_dangling(c: Contents, t: Trash, d: Dangling, mut r: Report) needs { Os } {
+    let name = c.view(d.name)
+    let alone = is_impossible(name) || ((try Os.stat(at(t.files), name)) is .Err(e) && e.is(std.os.ENOENT))
+    if alone && (try Os.stat(at(t.info), note_name(name))) is .Ok(m) && m.file == d.note {
+        unlink_note(t, name)
+        r.deleted += 1
+    }
+}
+
+/// Gives what is in the staging directory names of this process: a later put with the same process id could otherwise take one that is about to go.
+priv fn bury_leftovers(staging: At, mut next: u64, mut tombs: Vec<std.bytes.Bytes>) needs { Os } {
+    let names = Names.new()
+    let _ = try names.read(staging)
+    for n in names.all {
+        let name = names.view(n)
+        if name.starts_with(b"del.") { tombs.push(copy_of(name)) } else if (try bury(staging, name, staging, mut next)) is .Ok(tomb) { tombs.push(tomb.clone()) }
+    }
+}

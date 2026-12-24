@@ -1,0 +1,148 @@
+/// The two programs that rip runs: GNU `cp` and `fzf`.
+namespace rip
+
+@derive(Copy)
+@repr(C)
+priv struct Pipe { read: i32, write: i32 }
+
+/// Room for `posix_spawn_file_actions_t`: 80 bytes in glibc and musl.
+@derive(Copy)
+@repr(C)
+priv struct Actions { words: [u64; 10] }
+
+pub shareable extern service Child {
+    fn actions_init(mut actions: Actions) -> i32 = "posix_spawn_file_actions_init";
+    fn actions_destroy(mut actions: Actions) -> i32 = "posix_spawn_file_actions_destroy";
+    fn actions_open(mut actions: Actions, fd: i32, @ptr path: [u8], flags: i32, mode: u32) -> i32 = "posix_spawn_file_actions_addopen";
+    fn actions_dup(mut actions: Actions, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2";
+    fn pipe(mut ends: Pipe, flags: i32) -> i32 fails { std.os.Errno } = "pipe2";
+    fn spawn(mut pid: i32, @ptr file: [u8], actions: Actions, attributes: Option<std.ffi.Ptr<u8>>, @ptr argv: [std.ffi.Ptr<u8>], @ptr envp: [std.ffi.Ptr<u8>]) -> i32 = "posix_spawnp";
+    fn wait(pid: i32, mut status: i32, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+}
+
+priv const SIGPIPE: i32 = 13
+priv const SIG_DFL: u64 = 0
+priv const SIG_IGN: u64 = 1
+
+/// Makes writing to a closed pipe fail instead of ending rip half way through its work.
+pub fn ignore_sigpipe() needs { Kernel } { let _ = Kernel.signal(SIGPIPE, SIG_IGN) }
+
+/// Starts `argv`, found on `PATH`, without the environment variables named in `hide`.
+priv fn start(argv: Vec<std.bytes.Bytes>, hide: [str], actions: Actions) -> i32 needs { Kernel, Child, std.sys.Env, std.Unsafe } fails { Fault } {
+    let env = std.os.environ_bytes()
+    provide { std.mem.Arena } {
+        let args: Vec<std.ffi.Ptr<u8>> = []
+        for a in argv { args.push(c_string(a)?) }
+        args.push(std.ffi.Ptr.null())
+        let vars: Vec<std.ffi.Ptr<u8>> = []
+        for e in env {
+            let name = e.view_range(0, std.bytes.find_byte(e, 0, e.len(), '='))
+            if !(hide.any { h => name.eq(h) }) { vars.push(c_string(e)?) }
+        }
+        vars.push(std.ffi.Ptr.null())
+        let file = argv[0].clone()
+        file.push_byte(0)
+        let pid: i32 = 0
+        // An ignored signal stays ignored in the child, and neither program expects that.
+        let _ = Kernel.signal(SIGPIPE, SIG_DFL)
+        let code = Child.spawn(mut pid, file, actions, .None, args, vars)
+        ignore_sigpipe()
+        if code != 0 { fail .Os(code) }
+        pid
+    }
+}
+
+priv fn c_string(bytes: [u8]) -> std.ffi.Ptr<u8> needs { std.mem.Arena, std.Unsafe } fails { Fault } {
+    let s = std.ffi.CStr.from_bytes(bytes) catch { std.Malformed { .. } => fail .Os(std.os.EINVAL) }
+    std.ffi.Ptr.from_raw(s.as_ptr())
+}
+
+/// Waits for `pid` and says how it ended.
+priv fn finish(pid: i32, move said: std.bytes.Bytes) -> Ran needs { Child } fails { Fault } {
+    let status: i32 = 0
+    loop {
+        try {
+            let _ = Child.wait(pid, mut status, 0)?
+            break
+        } catch { std.os.Errno { code } => if code != std.os.EINTR { fail .Os(code) } }
+    }
+    let signal = status & 0x7f
+    if signal != 0 { return Ran { code: .None, how: "signal: $signal", said } }
+    let code = ((status >> 8) & 0xff).to_u8()
+    Ran { code: .Some(code), how: "exit status: $code", said }
+}
+
+priv fn read_all(fd: i32) -> std.bytes.Bytes needs { Kernel } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let had = out.len()
+        out.resize(had + 4096, 0)
+        let got = try { Kernel.read(fd, mut out.slice_mut(had, had + 4096))?.to_u64() } catch { std.os.Errno { .. } => 0 }
+        out.truncate(had + got)
+        if got == 0 { break }
+    }
+    out
+}
+
+priv fn pipe() -> Pipe needs { Child } fails { Fault } {
+    let ends = Pipe { read: -1, write: -1 }
+    try { let _ = Child.pipe(mut ends, std.os.O_CLOEXEC)? } catch { std.os.Errno { code } => fail .Os(code) }
+    ends
+}
+
+/// `cp -a -T --reflink=auto` between names in open directories. A `dup2` onto itself is what leaves a
+/// descriptor open in the child alone.
+pub fn copy_with_cp(from: i32, name: [u8], to: i32, new: [u8]) needs { Kernel, Child, std.sys.Env, std.Unsafe } fails { Fault } {
+    let argv: Vec<std.bytes.Bytes> = [bytes_of("cp"), bytes_of("-a"), bytes_of("-T"), bytes_of("--reflink=auto"), bytes_of("--")]
+    argv.push(under_fd(from, name))
+    argv.push(under_fd(to, new))
+    let err = pipe()?
+    let actions = Actions { words: [0; 10] }
+    let _ = Child.actions_init(mut actions)
+    let _ = Child.actions_open(mut actions, 0, b"/dev/null\0", std.os.O_RDONLY, 0)
+    let _ = Child.actions_open(mut actions, 1, b"/dev/null\0", std.os.O_WRONLY, 0)
+    let _ = Child.actions_dup(mut actions, err.write, 2)
+    let _ = Child.actions_dup(mut actions, from, from)
+    let _ = Child.actions_dup(mut actions, to, to)
+    let started = try start(argv, [], actions)
+    let _ = Child.actions_destroy(mut actions)
+    let _ = Kernel.close(err.write)
+    let said = if started is .Ok(_) { read_all(err.read) } else { std.bytes.Bytes.new() }
+    let _ = Kernel.close(err.read)
+    let pid = match move started {
+        .Ok(pid) => pid
+        .Err(e) => fail if e.is(std.os.ENOENT) { Fault.Why("cp not found on PATH (rip needs GNU coreutils)") } else { e }
+    }
+    let ran = finish(pid, move said)?
+    if ran.code != .Some(0) { fail .Why("cp failed (${ran.how}): ${std.text.from_utf8_lossy(ran.said).trim()}") }
+}
+
+priv fn under_fd(fd: i32, name: [u8]) -> std.bytes.Bytes {
+    let out = bytes_of("/proc/self/fd/$fd/")
+    out.push_bytes(name)
+    out
+}
+
+/// Runs a picker on the terminal. Its own configuration must not change the format of its output.
+pub fn run_picker(argv: Vec<std.bytes.Bytes>, input: [u8]) -> Ran needs { Kernel, Child, std.sys.Env, std.Unsafe } fails { Fault } {
+    let (stdin, stdout) = (pipe()?, pipe()?)
+    let actions = Actions { words: [0; 10] }
+    let _ = Child.actions_init(mut actions)
+    let _ = Child.actions_dup(mut actions, stdin.read, 0)
+    let _ = Child.actions_dup(mut actions, stdout.write, 1)
+    let started = try start(argv, ["FZF_DEFAULT_OPTS", "FZF_DEFAULT_OPTS_FILE"], actions)
+    let _ = Child.actions_destroy(mut actions)
+    let _ = Kernel.close(stdin.read)
+    let _ = Kernel.close(stdout.write)
+    if started is .Ok(_) {
+        let done: u64 = 0
+        // Someone who picks before all of it was read closes the pipe.
+        while done < input.len() {
+            done += try { Kernel.write(stdin.write, input[done..])?.to_u64() } catch { std.os.Errno { .. } => input.len() - done }
+        }
+    }
+    let _ = Kernel.close(stdin.write)
+    let said = if started is .Ok(_) { read_all(stdout.read) } else { std.bytes.Bytes.new() }
+    let _ = Kernel.close(stdout.read)
+    finish(started?, move said)?
+}

@@ -1,0 +1,76 @@
+/// `rip`: moves files to the freedesktop.org trash. docs/design.md says why it does what it does.
+namespace rip
+
+/// What a command uses of the world.
+pub bundle World = { Os, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+
+/// What every command works with.
+pub struct Context {
+    config: Config
+    mounts: Mounts
+    uid: u32
+    cwd: std.bytes.Bytes
+}
+
+priv fn open_context(named: Option<std.bytes.Bytes>) -> Context needs { World } fails { Fault } {
+    let config = load_config(named)?
+    let cwd = Os.cwd() catch { e => {
+        let other = absolute_var("PWD") ?? bytes_of("/")
+        warn("cannot determine the current directory ($e); using ${escape(other)} instead; a relative operand or PATH may fail")
+        other
+    } }
+    Context { config, mounts: Mounts.read_own()?, uid: Os.uid(), cwd }
+}
+
+/// Runs a command line, and answers the status to exit with: 0 if all went well, 1 if something did not, and 2 if nothing was tried.
+pub fn run(words: [std.bytes.Bytes]) -> u8 needs { World } {
+    let a = read_args(words) catch {
+        Stop.Print(text) => {
+            let _ = try std.sys.Stdio.write_out(text)
+            return 0
+        }
+        Stop.Refuse(problem) => {
+            let _ = try std.sys.Stdio.write_err_bytes(problem)
+            return 2
+        }
+    }
+    if a.completions is .Some(shell) {
+        let _ = try std.sys.Stdio.write_out(shell.completions())
+        return 0
+    }
+    if a.command == .Put && a.operands.is_empty() {
+        if a.has(.Force) { return 0 }
+        warn("missing operand")
+        return 2
+    }
+    let c = open_context(a.config) catch { e => {
+        warn("$e")
+        return 2
+    } }
+    let done = try {
+        match a.command {
+            .Put => put(c, a)?
+            .Undo => undo(c, a)?
+            .List => list(c, a)?
+            .Restore => restore(c, a)?
+            .Empty => empty(c, a)?
+            .Purge => purge(c, a)?
+        }
+    } catch { e => {
+        warn("$e")
+        false
+    } }
+    if done { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    // Outside, since a layer can only need `std.Unsafe` where it is already there.
+    provide { std.Unsafe } {
+        provide { Kernel, Child, std.os.FdAtSys, Os.Live } {
+            // Writing to a pipe that nobody reads fails then, and does not end rip half way through.
+            ignore_sigpipe()
+            Os.raise_files()
+            run(std.os.args_bytes())
+        }
+    }
+}

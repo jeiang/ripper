@@ -1,0 +1,18 @@
+/// What rip says to the person who runs it, and asks.
+namespace rip
+
+/// Without a terminal nobody can answer, and then nothing may happen that cannot be undone.
+pub fn confirm(question: str, skip: str) -> bool needs { std.sys.Stdio } fails { Fault } {
+    if !std.sys.Stdio.is_tty(0) { fail .Why("$question (no terminal to ask on; $skip skips this question)") }
+    let _ = try std.sys.Stdio.write_err_bytes("rip: $question [y/N] ")
+    let line = std.bytes.Bytes.new()
+    while std.bytes.find_byte(line, 0, line.len(), '\n') == line.len() {
+        if (std.sys.Stdio.read_in(mut line) catch { e => fail .Why("$e") }) == 0 { break }
+    }
+    let answer = line.view_of().trim_ascii()
+    answer.eq(b"y") || answer.eq(b"Y") || answer.eq(b"yes") || answer.eq(b"Yes")
+}
+
+pub fn warn(problem: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("rip: $problem") }
+
+pub fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
