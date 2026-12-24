@@ -7,6 +7,11 @@ and `rip` uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+
+### Fixed
+
+- Trashing works when the home trash is a symlink, instead of failing with "Not
+  a directory".
 ## [1.0.1] - 2026-11-06
 
 ### Changed

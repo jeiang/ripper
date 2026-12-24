@@ -111,6 +111,27 @@ fn downloads_via_persist() {
     assert!(info.contains("Path=/home/u/Downloads/x"), "{info}");
 }
 
+/// impermanence's "symlink" method: the home trash links into the persistent
+/// subvolume.
+#[test]
+fn symlinked_home_trash_is_followed() {
+    let mut sandbox = Sandbox::artemis();
+    sandbox.without("/home/u/.local/share/Trash");
+    let share = sandbox.host("/home/u/.local/share");
+    std::fs::create_dir_all(&share).unwrap();
+    std::os::unix::fs::symlink("/persist/u/.local/share/Trash", share.join("Trash")).unwrap();
+    let target = sandbox.host("/home/u/Downloads").join("x");
+    std::fs::write(&target, b"hello").unwrap();
+    let before = inode(&target);
+
+    assert_ok(&sandbox.rip("/home/u/Downloads", &["x"]));
+    let trash = sandbox.host("/persist").join("u/.local/share/Trash");
+    assert_eq!(inode(&trash.join("files/x")), before, "must be a rename");
+
+    assert_ok(&sandbox.rip("/home/u/Downloads", &["undo"]));
+    assert_eq!(inode(&target), before);
+}
+
 #[test]
 fn pside_bind_root_uses_home_trash() {
     let uid = getuid().as_raw();

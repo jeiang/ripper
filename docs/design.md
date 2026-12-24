@@ -111,11 +111,13 @@ Each item here is a deliberate choice, reversible if it causes trouble:
   before either is created). Exactly one of the two missing is corruption,
   not impermanence: it warns and is skipped, the same as a topdir trash
   missing one of them, instead of silently hiding real trashed data.
+- **Home trash: symlink.** A home trash that is a symlink (impermanence's
+  "symlink" method) is followed. A topdir trash never is.
 - **Home trash: relative `Path=` base.** A relative `Path=` in the home
   trash resolves against `$XDG_DATA_HOME` itself, not the canonicalized
-  `Trash` directory's parent. This only differs when `Trash` is a symlink
-  (impermanence's "symlink" method): resolving against the symlink's target
-  instead would misplace `restore`/`undo`'s output.
+  `Trash` directory's parent. This only differs when `Trash` is a symlink:
+  resolving against the symlink's target instead would misplace
+  `restore`/`undo`'s output.
 
 ## 2. CLI parsing
 

@@ -254,15 +254,18 @@ pub fn home_path() -> Result<PathBuf, String> {
     Ok(home.join(".local/share/Trash"))
 }
 
-/// Opens (and, if `create`, first makes) the home trash at `path`
-/// (`home_path()`'s result). The path is canonicalized so a symlinked
+/// Opens the home trash at `path` (`home_path()`'s result), and with `create`
+/// makes what is missing of it. The path is canonicalized so a symlinked
 /// `Trash` is followed -- unlike a topdir trash, this one is entirely under
 /// the user's own home directory tree, so following it is expected, not a
 /// hazard `O_NOFOLLOW` needs to guard against. Read-only commands pass
 /// `create: false` and get `Ok(None)` for a trash that does not exist yet.
 pub fn open_home(path: &Path, create: bool, uid: u32) -> io::Result<Option<Trash>> {
     if create {
-        ensure_home(path)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        mkdir_ignore_exists(CWD, path)?;
     }
     let canonical = match std::fs::canonicalize(path) {
         Ok(p) => p,
@@ -276,6 +279,10 @@ pub fn open_home(path: &Path, create: bool, uid: u32) -> io::Result<Option<Trash
     };
     if sys::stat_at(&dir, ".")?.uid != uid {
         return Ok(None);
+    }
+    if create {
+        mkdir_ignore_exists(&dir, "files")?;
+        mkdir_ignore_exists(&dir, "info")?;
     }
     // `path`'s own parent (`$XDG_DATA_HOME`), not `canonical`'s: the spec
     // resolves a relative `Path=` in the home trash against `$XDG_DATA_HOME`
@@ -294,19 +301,6 @@ pub fn open_home(path: &Path, create: bool, uid: u32) -> io::Result<Option<Trash
     // all" to a read-only command, not a warning-worthy oddity. Only one of
     // the two missing is never silenced by `missing_ok` (see `finish_open`).
     finish_open(dir, Scope::Home, canonical, base, true)
-}
-
-/// `create_dir_all($XDG_DATA_HOME)`, then `mkdirat` `Trash`, `files` and
-/// `info` with mode 0700 (`EEXIST` ignored throughout).
-fn ensure_home(path: &Path) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    mkdir_ignore_exists(CWD, path)?;
-    let dir = sys::open_dir(CWD, path)?;
-    mkdir_ignore_exists(&dir, "files")?;
-    mkdir_ignore_exists(&dir, "info")?;
-    Ok(())
 }
 
 fn mkdir_ignore_exists(d: impl AsFd, n: impl rustix::path::Arg) -> io::Result<()> {
@@ -349,7 +343,7 @@ pub fn open_trash(path: &Path, base: &Path, uid: u32) -> io::Result<Option<Trash
 /// means: `Ok(None)` (ordinary, silent -- see `open_home`'s caller) or a
 /// warning-worthy `Err` (see `open_trash`'s caller, which always passes
 /// `false`). Exactly one of the two missing is never silent, `missing_ok`
-/// or not: that is corruption (e.g. a crash between `ensure_home()`'s two
+/// or not: that is corruption (e.g. a crash between `open_home()`'s two
 /// `mkdirat` calls), not "no trash dir yet", and it can hide real trashed
 /// data if swallowed.
 fn finish_open(
