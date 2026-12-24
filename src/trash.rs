@@ -456,18 +456,18 @@ pub(crate) fn reread_info(t: &Trash, name: &OsStr) -> Option<(Ident, Vec<u8>)> {
         Mode::empty(),
     )
     .ok()?;
-    let id = sys::ident(&fd).ok()?;
-    let mut file = std::fs::File::from(fd);
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_INFO_SIZE {
+    let meta = sys::stat_fd(&fd).ok()?;
+    let id = meta.id;
+    if !meta.is_reg() || meta.size > MAX_INFO_SIZE {
         return Some((id, Vec::new()));
     }
-    // `meta.len()` above is only a fast path: a writer with access to this
+    // `meta.size` above is only a fast path: a writer with access to this
     // topdir's info/ can grow the file between that fstat and the read
     // below (docs/design.md invariant 6), so the read itself stays capped
     // too, rather than trusting the size fstat reported.
-    let mut buf = Vec::new();
-    (&mut file)
+    // 32 spare bytes let `read_to_end` find the end without growing `buf`.
+    let mut buf = Vec::with_capacity(meta.size as usize + 32);
+    std::fs::File::from(fd)
         .take(MAX_INFO_SIZE + 1)
         .read_to_end(&mut buf)
         .ok()?;
@@ -601,12 +601,13 @@ fn load_info_entry(
     c: &mut Contents,
     paired: &mut HashSet<OsString>,
 ) {
-    let Ok(info_lstat) = sys::stat_at(&t.info, info_file_name(name)) else {
-        return; // raced away since read_names
-    };
-    let files_meta = sys::stat_at(&t.files, name);
-    match files_meta {
+    let lstat_info = || sys::stat_at(&t.info, info_file_name(name));
+    let entry_meta = match sys::stat_at(&t.files, name) {
+        Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
+            let Ok(info_lstat) = lstat_info() else {
+                return; // raced away since read_names
+            };
             c.dangling.push(Dangling {
                 trash: idx,
                 name: name.to_owned(),
@@ -616,10 +617,11 @@ fn load_info_entry(
             return;
         }
         Err(_) => return, // some other stat error: leave unpaired, try again next time
-        Ok(_) => {}
-    }
-    let entry_meta = files_meta.unwrap();
+    };
     let Some((info_id, bytes)) = reread_info(t, name) else {
+        let Ok(info_lstat) = lstat_info() else {
+            return; // raced away since read_names
+        };
         // files/NAME is confirmed present (above), so this is not a race:
         // the info exists (the lstat above found it) but cannot be opened
         // at all (ELOOP: a symlink; EACCES: unreadable). Record it as an

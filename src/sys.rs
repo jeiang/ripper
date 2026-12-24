@@ -121,14 +121,15 @@ pub fn stat_at(d: impl AsFd, n: impl Arg) -> io::Result<Meta> {
     Ok(to_meta(x))
 }
 
-/// The identity of `fd` itself (like `fstat`), for any fd type.
-pub fn ident(fd: impl AsFd) -> io::Result<Ident> {
+/// `fstat`, for any fd type.
+pub fn stat_fd(fd: impl AsFd) -> io::Result<Meta> {
     let x = fs::statx(fd, "", AtFlags::EMPTY_PATH, statx_mask())?;
-    Ok(Ident {
-        dev: Dev(x.stx_dev_major, x.stx_dev_minor),
-        ino: x.stx_ino,
-        mnt: x.stx_mnt_id,
-    })
+    Ok(to_meta(x))
+}
+
+/// The identity of `fd` itself.
+pub fn ident(fd: impl AsFd) -> io::Result<Ident> {
+    Ok(stat_fd(fd)?.id)
 }
 
 /// `readlink /proc/self/fd/N`: the canonical path to `fd` in this namespace.
