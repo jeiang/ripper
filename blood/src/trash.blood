@@ -46,9 +46,23 @@ pub fn home_dir() -> std.bytes.Bytes needs { std.sys.Env } fails { Fault } {
     clean(value)
 }
 
-/// Opens the home trash at `path`, which may be a link to it. Makes it if `create`. `.None` if there is none.
-pub fn open_home(path: [u8], create: bool, uid: u32) -> Option<Trash> needs { Os } fails { Fault } {
-    if create { make_home(path)? }
+/// Opens the home trash at `path`, and makes what is missing of it.
+pub fn make_home(path: [u8], uid: u32) -> Option<Trash> needs { Os } fails { Fault } {
+    // Mostly it is there already. If not, the calls below say what is wrong with it.
+    let found: Option<Trash> = open_home(path, uid) catch { _ => .None }
+    if move found is .Some(t) { return .Some(move t) }
+    let (parent, _) = split_last(path)
+    make_parents(parent)?
+    make_dir(.Cwd, path, 0o700)?
+    let dir = Os.open_below(.Cwd, path, false)?
+    defer Os.close(move dir)
+    make_dir(at(dir), b"files", 0o700)?
+    make_dir(at(dir), b"info", 0o700)?
+    open_home(path, uid)?
+}
+
+/// Opens the home trash at `path`, which may be a link to it. `.None` if there is none.
+pub fn open_home(path: [u8], uid: u32) -> Option<Trash> needs { Os } fails { Fault } {
     let dir = Os.open_below(.Cwd, path, false) catch { e => { if means_none(e) { return .None } else { fail e } } }
     let real = Os.read_link(fd_link(at(dir))) catch { e => {
         Os.close(move dir)
@@ -58,16 +72,6 @@ pub fn open_home(path: [u8], create: bool, uid: u32) -> Option<Trash> needs { Os
     let (base, _) = split_last(path)
     // Its parent can be in place before anything is trashed, so without files/ and info/ it is just new.
     finish_open(move dir, .Home, move real, copy_of(base), uid, true)?
-}
-
-priv fn make_home(path: [u8]) needs { Os } fails { Fault } {
-    let (parent, _) = split_last(path)
-    make_parents(parent)?
-    make_dir(.Cwd, path, 0o700)?
-    let dir = Os.open_below(.Cwd, path, false)?
-    defer Os.close(move dir)
-    make_dir(at(dir), b"files", 0o700)?
-    make_dir(at(dir), b"info", 0o700)?
 }
 
 /// Makes a directory, unless something has the name.
@@ -118,19 +122,21 @@ priv fn finish_open(move dir: std.os.Fd, scope: Scope, move path: std.bytes.Byte
     .Some(Trash { scope, path: move path, base: move base, dir: move dir, files: move files, info: move info, is, files_are })
 }
 
-/// The home trash, if there is one, and then those of every mount. The same directory can show up at several places; the first counts.
-pub fn discover(move home: Option<Trash>, ms: Mounts, uid: u32, mut warnings: Vec<str>) -> Vec<Trash> needs { Os } {
-    let out: Vec<Trash> = Vec.new_linear<Trash>()
-    if move home is .Some(t) { out.push_linear(move t) }
+/// Adds the trash directories of every mount, or only of those of filesystem `fs`, to `out`. The same directory can show up at several
+/// places; the first counts.
+pub fn discover(ms: Mounts, fs: Option<u64>, uid: u32, mut out: Vec<Trash>, mut warnings: Vec<str>) needs { Os } {
     let (own, shared) = (".Trash-$uid", "$uid")
     for m in ms.all {
-        if !m.holds_files { continue }
+        if !m.holds_files || (fs is .Some(only) && m.fs != only) { continue }
         let point = ms.path(m.point)
         let admin = join(point, b".Trash")
-        if (try Os.stat(.Cwd, admin)) is .Ok(a) && a.is_dir() && a.is_sticky() { find_at(join(admin, shared), point, uid, mut out, mut warnings) }
+        match (try Os.stat(.Cwd, admin)) {
+            .Ok(a) => if a.is_dir() && a.is_sticky() { find_at(join(admin, shared), point, uid, mut out, mut warnings) }
+            // A file is mounted there, or a directory that this user may not look into.
+            .Err(e) => if e.is(std.os.ENOTDIR) || e.is(std.os.EACCES) { continue }
+        }
         find_at(join(point, own), point, uid, mut out, mut warnings)
     }
-    out
 }
 
 priv fn find_at(path: [u8], base: [u8], uid: u32, mut out: Vec<Trash>, mut warnings: Vec<str>) needs { Os } {
@@ -196,11 +202,13 @@ pub enum Reading {
 pub fn load_all(ms: Mounts, uid: u32, reading: Reading) -> (Vec<Trash>, Contents) needs { World } fails { Fault } {
     let path = home_trash_path()?
     let c = Contents.new()
-    let home = open_home(path, false, uid) catch { e => {
-        c.warnings.push("skipping ${std.text.from_utf8_lossy(path)}: $e")
-        .None
-    } }
-    let ts = discover(move home, ms, uid, mut c.warnings)
+    let ts: Vec<Trash> = Vec.new_linear<Trash>()
+    match (try open_home(path, uid)) {
+        .Ok(.Some(home)) => ts.push_linear(move home)
+        .Ok(.None) => ()
+        .Err(e) => c.warnings.push("skipping ${std.text.from_utf8_lossy(path)}: $e")
+    }
+    discover(ms, .None, uid, mut ts, mut c.warnings)
     c.load(ts.view_linear(), reading)
     (move ts, move c)
 }
@@ -349,15 +357,19 @@ pub fn Contents.note_is_same(c: Contents, t: Trash, name: [u8], note: Note) -> b
     read_note_file(t, name, .Act, mut now) is .Some(n) && n.file == note.file && now.view_of().eq(note.text.of(c.notes))
 }
 
-/// Whether both files of `e` are still what they were when they were read.
-pub fn Contents.still_same(c: Contents, t: Trash, e: Entry) -> bool needs { Os } {
+/// What `files/` has for `e`, if that and the `.trashinfo` are still what they were when they were read.
+pub fn Contents.still_same(c: Contents, t: Trash, e: Entry) -> Option<Meta> needs { Os } {
     let name = c.view(e.name)
-    if !((try Os.stat(at(t.files), name)) is .Ok(m) && m.file == e.file) { return false }
-    let info = try Os.stat(at(t.info), note_name(name))
-    let .Some(note) = e.note else { return info is .Err(gone) && gone.is(std.os.ENOENT) }
-    if c.note_is_same(t, name, note) { return true }
-    if note.text.start != note.text.end || !(info is .Ok(i) && i.file == note.file) { return false }
-    // It could not be opened before, and still cannot.
+    let m = Os.stat(at(t.files), name) catch { _ => return .None }
+    if m.file != e.file { return .None }
+    let same = if e.note is .Some(note) { c.note_is_same(t, name, note) || is_still_closed(t, name, note) }
+        else { (try Os.stat(at(t.info), note_name(name))) is .Err(gone) && gone.is(std.os.ENOENT) }
+    if same { .Some(m) } else { .None }
+}
+
+/// Whether `note` could not be opened when it was read, and is still the same file and cannot be opened.
+priv fn is_still_closed(t: Trash, name: [u8], note: Note) -> bool needs { Os } {
+    if note.text.start != note.text.end || !((try Os.stat(at(t.info), note_name(name))) is .Ok(i) && i.file == note.file) { return false }
     let fd = Os.open(at(t.info), note_name(name), .Note) catch { _ => return true }
     Os.close(move fd)
     false
@@ -437,13 +449,13 @@ pub fn Trash.open_base(t: Trash) -> std.os.Fd needs { Os } fails { Fault } {
     move fd
 }
 
-/// Why `files/NAME`, which is `m`, must not move: something may have been mounted on it since it was trashed.
+/// Why `files/NAME`, which is `m`, must not move: something may be mounted on it by now.
 priv fn conflict_in(t: Trash, ms: Mounts, files: [u8], name: [u8], m: Meta) -> Option<str> {
     ms.conflict(ms.by_id(t.is.mnt)?, join(files, name), m.is_mount_root())
 }
 
-/// Moves `from/name` to the staging directory, under a name that says it is going. `next` counts on over a whole batch, or each
-/// entry would try the names of all before it.
+/// Moves `from/name` to the staging directory, under a name that says it is going. `next` counts on, or each entry of a
+/// batch would try the names of all before it.
 priv fn bury(from: At, name: [u8], staging: At, mut next: u64) -> std.bytes.Bytes needs { Os } fails { Fault } {
     let pid = Os.pid()
     for _ in 0..1_000_000u64 {
@@ -475,7 +487,7 @@ pub fn Contents.discard_entry(c: Contents, t: Trash, ms: Mounts, name: [u8], fil
         fail .Why("the trash entry changed identity; leaving it in place")
     }
     if c.note_is_same(t, name, note) { unlink_note(t, name) }
-    let left = discard(at(staging), tomb, t.is.mnt).kept.len()
+    let left = discard(at(staging), tomb, 0, t.is.mnt).kept.len()
     if left > 0 { fail .Why("could not fully remove the discarded copy ($left entries kept)") }
 }
 
@@ -496,7 +508,7 @@ pub fn Contents.delete(c: Contents, t: Trash, ms: Mounts, entries: [u64], dangli
     } }
     let .Some(staging) = move opened else { return r }
     defer Os.close(move staging)
-    let tombs: Vec<std.bytes.Bytes> = []
+    let tombs = Names.new()
     if (try t.lock(std.os.LOCK_EX)) is .Err(e) {
         r.keep(t.path, "$e")
         return r
@@ -508,23 +520,19 @@ pub fn Contents.delete(c: Contents, t: Trash, ms: Mounts, entries: [u64], dangli
     for i in entries { c.bury_entry(t, ms, files, c.entries[i], at(staging), mut next, mut tombs, mut r) }
     for i in dangling { c.delete_dangling(t, c.dangling[i], mut r) }
     t.unlock()
-    for tomb in tombs {
-        let gone = discard(at(staging), tomb, t.is.mnt)
+    for tomb in tombs.all {
+        let gone = discard(at(staging), tombs.view(tomb), tomb.kind, t.is.mnt)
         r.kept.append_move(move gone.kept)
     }
     r
 }
 
-priv fn Contents.bury_entry(c: Contents, t: Trash, ms: Mounts, files: [u8], e: Entry, staging: At, mut next: u64, mut tombs: Vec<std.bytes.Bytes>, mut r: Report) needs { Os } {
+priv fn Contents.bury_entry(c: Contents, t: Trash, ms: Mounts, files: [u8], e: Entry, staging: At, mut next: u64, mut tombs: Names, mut r: Report) needs { Os } {
     let name = c.view(e.name)
-    if !c.still_same(t, e) {
+    let .Some(m) = c.still_same(t, e) else {
         r.keep(name, "changed since it was listed")
         return
     }
-    let m = Os.stat(at(t.files), name) catch { why => {
-        r.keep(name, "$why")
-        return
-    } }
     if conflict_in(t, ms, files, name, m) is .Some(why) {
         r.keep(name, why)
         return
@@ -534,7 +542,7 @@ priv fn Contents.bury_entry(c: Contents, t: Trash, ms: Mounts, files: [u8], e: E
         r.keep(name, "$why")
         return
     } }
-    tombs.push(move tomb)
+    tombs.all.push(tombs.add(tomb, if m.is_dir() { KIND_DIR } else { KIND_OTHER }))
     if e.note is .Some(_) { unlink_note(t, name) }
     r.deleted += 1
 }
@@ -550,11 +558,12 @@ priv fn Contents.delete_dangling(c: Contents, t: Trash, d: Dangling, mut r: Repo
 }
 
 /// Gives what is in the staging directory names of this process: a later put with the same process id could otherwise take one that is about to go.
-priv fn bury_leftovers(staging: At, mut next: u64, mut tombs: Vec<std.bytes.Bytes>) needs { Os } {
+priv fn bury_leftovers(staging: At, mut next: u64, mut tombs: Names) needs { Os } {
     let names = Names.new()
     let _ = try names.read(staging)
     for n in names.all {
         let name = names.view(n)
-        if name.starts_with(b"del.") { tombs.push(copy_of(name)) } else if (try bury(staging, name, staging, mut next)) is .Ok(tomb) { tombs.push(tomb.clone()) }
+        if name.starts_with(b"del.") { tombs.all.push(tombs.add(name, n.kind)) }
+        else if (try bury(staging, name, staging, mut next)) is .Ok(tomb) { tombs.all.push(tombs.add(tomb, n.kind)) }
     }
 }

@@ -325,9 +325,13 @@ pub struct Names {
 pub struct NameAt {
     from: u64
     len: u16
-    /// `d_type`: 4 is a directory, and 0 a filesystem that does not say.
+    /// `d_type`, or 0 if that is not known.
     kind: u8
 }
+
+pub const KIND_DIR: u8 = 4
+/// A regular file, for something of which it only counts that it is no directory.
+pub const KIND_OTHER: u8 = 8
 
 /// As many bytes of records as one call asks for.
 priv const RECORDS: u64 = 32768

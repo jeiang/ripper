@@ -239,16 +239,16 @@ pub struct Kept { path: std.bytes.Bytes, why: str }
 
 /// Deletes `dir/name`, which is rip's own: a staging box, or an entry on its way out. Everything goes, and a
 /// directory of this user gets the permissions that takes.
-pub fn discard(dir: At, name: [u8], mnt: u64) -> Removal needs { Os } { remove(dir, name, mnt, Tree.empty(), true) }
+pub fn discard(dir: At, name: [u8], kind: u8, mnt: u64) -> Removal needs { Os } { remove(dir, name, kind, mnt, Tree.empty(), true) }
 
 /// Deletes from `dir/name`, which was copied, what `tree` allows.
-pub fn remove_copied(dir: At, name: [u8], mnt: u64, tree: Tree) -> Removal needs { Os } { remove(dir, name, mnt, tree, false) }
+pub fn remove_copied(dir: At, name: [u8], mnt: u64, tree: Tree) -> Removal needs { Os } { remove(dir, name, 0, mnt, tree, false) }
 
 /// Carries on after a failure, and reports what it kept.
-priv fn remove(dir: At, name: [u8], mnt: u64, tree: Tree, own: bool) -> Removal needs { Os } {
+priv fn remove(dir: At, name: [u8], kind: u8, mnt: u64, tree: Tree, own: bool) -> Removal needs { Os } {
     let r = Remover { names: Names.new(), path: copy_of(name), mnt, own, uid: Os.uid(), out: Removal {} }
     let levels: Vec<Level> = Vec.new_linear<Level>()
-    let root = r.names.add(name, 0)
+    let root = r.names.add(name, kind)
     if r.enter(dir, root, .Some(0), tree, 0) is .Some(l) { levels.push_linear(move l) }
     while !levels.is_empty_linear() {
         let last = levels.len_linear() - 1
@@ -292,7 +292,7 @@ priv fn Remover.done(mut r: Remover, result: Result<(), Fault>) {
 /// Deletes the entry at `path`, or opens it if it is a directory.
 priv fn Remover.enter(mut r: Remover, dir: At, entry: NameAt, i: Option<u64>, tree: Tree, above: u64) -> Option<Level> needs { Os } {
     // In rip's own trees nothing needs a look before it goes, except directories and what may be one.
-    if r.own && entry.kind != 0 && entry.kind != 4 {
+    if r.own && entry.kind != 0 && entry.kind != KIND_DIR {
         let gone = try Os.unlink(dir, r.names.view(entry))
         if !(gone is .Err(e) && e.is(std.os.EISDIR)) {
             r.done(gone)
@@ -375,5 +375,5 @@ pub fn StagingBox.finish(move b: StagingBox, dir: At) needs { Os } {
 pub fn StagingBox.abandon(move b: StagingBox, dir: At, mnt: u64) needs { Os } {
     let StagingBox { name, dir: fd } = move b
     Os.close(move fd)
-    let _ = discard(dir, name, mnt)
+    let _ = discard(dir, name, KIND_DIR, mnt)
 }

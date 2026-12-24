@@ -291,19 +291,22 @@ priv fn Contents.restore_one(c: Contents, ctx: Context, a: Args, t: Trash, e: En
     let is = Os.stat_open(to)?
     let dir = Os.read_link(fd_link(to))?
     let entry_name = c.view(e.name)
-    let route: Option<Route> = if is.file.dev == t.files_are.file.dev { ctx.mounts.route(split_last(place).0, t.files_are, dir, is)? } else { .None }
+    // On one mount no other is needed to rename.
+    let direct = is.mnt == t.files_are.mnt && is.file.dev == t.files_are.file.dev
+    let route: Option<Route> = if !direct && is.file.dev == t.files_are.file.dev { ctx.mounts.route(split_last(place).0, t.files_are, dir, is)? } else { .None }
     defer close_route(move route)
     // Asked before the lock is taken, since `empty` would wait for the answer.
-    if route is .None && !a.has(.Yes) {
+    if !direct && route is .None && !a.has(.Yes) {
         let size = walk(at(t.files), entry_name, .Measure)?.size
         if size > ctx.config.copy_threshold && !confirm("copy ${human(size)} back to ${escape(path)}?", "-y")? { return .None }
     }
     t.lock(std.os.LOCK_SH)?
     defer t.unlock()
-    if !c.still_same(t, e) { fail changed() }
+    if c.still_same(t, e) is .None { fail changed() }
     let .Some(note) = e.note else { fail changed() }
-    if route is .Some(r) {
-        match (try rename_free(at(r.from), entry_name, at(r.to), name, rename)) {
+    if direct || route is .Some(_) {
+        let (from, onto) = if route is .Some(r) { (at(r.from), at(r.to)) } else { (at(t.files), to) }
+        match (try rename_free(from, entry_name, onto, name, rename)) {
             .Ok(taken) => {
                 kept = true
                 // A put may have used the name since.
@@ -327,7 +330,7 @@ priv fn Contents.restore_one(c: Contents, ctx: Context, a: Args, t: Trash, e: En
 priv fn Contents.copy_back(c: Contents, t: Trash, e: Entry, to: At, mnt: u64, name: [u8], rename: bool) -> std.bytes.Bytes needs { Os } fails { Fault } {
     let box = make_box(to, ".rip-restore")?
     errdefer box.abandon(to, mnt)
-    if !c.still_same(t, e) { fail changed() }
+    if c.still_same(t, e) is .None { fail changed() }
     Os.copy(at(t.files), c.view(e.name), at(box.dir), b"item") catch { why => fail .Why("copying back failed: $why") }
     let taken = rename_free(at(box.dir), b"item", to, name, rename)?
     box.finish(to)
