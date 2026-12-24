@@ -41,7 +41,7 @@ pub fn show_time(t: std.time.DateTime) -> str {
 priv fn digits(t: [u8], mut i: u64, least: u64, most: u64) -> Option<u64> {
     let n: u64 = 0
     let count: u64 = 0
-    while count < most && i < t.len() && t[i] >= '0' && t[i] <= '9' {
+    while count < most && i < t.len() && is_digit(t[i]) {
         n = n * 10 + (t[i] - '0').to_u64()
         count += 1
         i += 1
@@ -56,8 +56,8 @@ priv fn skip(t: [u8], mut i: u64, c: u8) -> bool {
 }
 
 /// Reads `DeletionDate`: `2026-09-21T10:30:05` as the specification has it, and what other programs
-/// write. The date may have no dashes, and then the hour may have one digit; the time may be cut
-/// short, and may have a fraction and an offset, which says nothing about the local clock.
+/// write. The date or the time may have no marks, and the time may be cut short, or have a fraction or an offset,
+/// which says nothing about the local clock. After a date without dashes, a time with colons may leave out zeros.
 pub fn read_time(text: [u8]) -> Option<std.time.DateTime> {
     let t = text.trim_ascii()
     let i: u64 = 0
@@ -69,20 +69,17 @@ pub fn read_time(text: [u8]) -> Option<std.time.DateTime> {
     let (hour, minute, second, nano): (u64, u64, u64, u64) = (0, 0, 0, 0)
     if i < t.len() {
         if !skip(t, mut i, 'T') && !skip(t, mut i, 't') && !skip(t, mut i, ' ') { return .None }
-        let least: u64 = if dashed { 2 } else { 1 }
+        let short = !dashed && std.bytes.count_byte(t[i..], ':') == 2 && t[i..].all({ c => c == ':' || is_digit(c) })
+        let least: u64 = if short { 1 } else { 2 }
         hour = digits(t, mut i, least, 2)?
         let colons = skip(t, mut i, ':')
-        if colons || (i < t.len() && t[i] >= '0' && t[i] <= '9') {
+        if colons || starts_with_digit(t[i..]) {
             minute = digits(t, mut i, least, 2)?
-            if if colons { skip(t, mut i, ':') } else { i < t.len() && t[i] >= '0' && t[i] <= '9' } {
+            if if colons { skip(t, mut i, ':') } else { starts_with_digit(t[i..]) } {
                 second = digits(t, mut i, least, 2)?
                 // A leap second.
                 if second == 60 { second = 59 }
-                if skip(t, mut i, '.') || skip(t, mut i, ',') {
-                    let from = i
-                    nano = digits(t, mut i, 1, 9)?
-                    for _ in i - from..9 { nano *= 10 }
-                }
+                if skip(t, mut i, '.') || skip(t, mut i, ',') { nano = fraction_at(t, mut i)?.to_u64() }
             }
         }
         if !is_zone(t[i..]) { return .None }
@@ -93,15 +90,18 @@ pub fn read_time(text: [u8]) -> Option<std.time.DateTime> {
     .Some(std.time.DateTime { date, time })
 }
 
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn starts_with_digit(t: [u8]) -> bool { !t.is_empty() && is_digit(t[0]) }
+
 /// Whether `t` is nothing, or an offset such as `+02:00`, a zone such as `[Europe/Paris]`, or both.
 priv fn is_zone(t: [u8]) -> bool {
     let i: u64 = 0
     if skip(t, mut i, '+') || skip(t, mut i, '-') {
         let count: u64 = 0
         loop {
-            if digits(t, mut i, 2, 2) is .None { return false }
+            if (digits(t, mut i, 2, 2) ?? 99) > (if count == 0 { 25 } else { 59 }) { return false }
             count += 1
-            if count == 3 || !(skip(t, mut i, ':') || (i < t.len() && t[i] >= '0' && t[i] <= '9')) { break }
+            if count == 3 || !(skip(t, mut i, ':') || starts_with_digit(t[i..])) { break }
         }
     }
     while skip(t, mut i, '[') {
@@ -182,7 +182,7 @@ priv const NAMES: [str; 10] = [
 
 /// Reads a whole number that fits.
 priv fn whole(t: [u8], mut i: u64) -> Option<i64> {
-    if i == t.len() || t[i] < '0' || t[i] > '9' { return .None }
+    if !starts_with_digit(t[i..]) { return .None }
     (try std.bytes.parse_i64(t, 10, mut i)).ok()
 }
 
@@ -222,14 +222,15 @@ priv fn read_friendly(t: [u8], mut i: u64) -> Option<(Age, bool)> {
         while i < t.len() && ((t[i] >= 'a' && t[i] <= 'z') || t[i] >= 0x80) { i += 1 }
         let name = " ${std.text.from_utf8_lossy(t[from..i])} "
         let at = NAMES.find_index({ names => names.contains(name) })?
-        if at < next || (split && at < HOURS_AT) { return .None }
+        // Nothing is shorter than a nanosecond.
+        if at < next || (split && (at < HOURS_AT || at == NAMES.len() - 1)) { return .None }
         age.add(at, n, fraction)?
         next = at + 1
         if skip(t, mut i, ',') {
             if !skip_blanks(t, mut i) { return .None }
         } else {
             let _ = skip_blanks(t, mut i)
-            if split || i == t.len() || t[i] < '0' || t[i] > '9' { break }
+            if split || !starts_with_digit(t[i..]) { break }
         }
     }
     let _ = skip_blanks(t, mut i)
@@ -245,26 +246,24 @@ priv fn read_friendly(t: [u8], mut i: u64) -> Option<(Age, bool)> {
 priv fn read_iso(t: [u8], mut i: u64) -> Option<(Age, bool)> {
     let age = Age {}
     let next: u64 = 0
-    let parts: u64 = 0
-    while i < t.len() {
-        if next <= HOURS_AT && (skip(t, mut i, 'T') || skip(t, mut i, 't')) {
+    let clock = false
+    loop {
+        if !clock && (skip(t, mut i, 'T') || skip(t, mut i, 't')) {
+            clock = true
             next = HOURS_AT
-            parts = 0
-            if i == t.len() { return .None }
         }
         let n = whole(t, mut i)?
         let split = skip(t, mut i, '.') || skip(t, mut i, ',')
         let fraction = if split { fraction_at(t, mut i)? } else { 0 }
         if i == t.len() { return .None }
-        let letters = if next >= HOURS_AT { "    hms" } else { "ymwd" }
+        let letters = if clock { "    hms" } else { "ymwd" }
         let at = std.bytes.find_byte(letters, 0, letters.len(), t[i] | 0x20)
-        if at == letters.len() || at < next || (split && at < HOURS_AT) { return .None }
+        if at == letters.len() || at < next || (split && !clock) { return .None }
         i += 1
         age.add(at, n, fraction)?
         next = if split { 7 } else { at + 1 }
-        parts += 1
+        if i == t.len() { return .Some((age, false)) }
     }
-    if parts == 0 { .None } else { .Some((age, false)) }
 }
 
 /// The local time that was `age` before `now`. Months and days go back on the calendar and keep the time of
