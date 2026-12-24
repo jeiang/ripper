@@ -76,7 +76,7 @@
             # needs `complete`/`compgen`/`compopt`, which plain `bash` is
             # built without -- bashInteractive first on PATH gives the
             # sandbox that bash instead of the plain one already on it).
-            ++ lib.optionals stdenv.hostPlatform.isLinux [ bashInteractive bubblewrap btrfs-progs util-linux fish fzf zsh bash-completion ];
+            ++ lib.optionals stdenv.hostPlatform.isLinux [ bashInteractive bubblewrap btrfs-progs util-linux fish fzf zsh bash-completion hyperfine ];
         };
       });
     };
