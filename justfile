@@ -31,5 +31,5 @@ release VERSION:
 # would break flake evaluation there. `path:.` makes Nix read the synced copy as a plain
 # directory instead of a git repository, so it works without .git.
 artemis target="test":
-	rsync -a --delete --exclude /.git --exclude /target --exclude '/result*' --exclude /.claude ./ artemis.jeiang.vpn:/tmp/ripper-{{file_name(justfile_directory())}}/
+	rsync -a --delete --exclude /.git --exclude /target --exclude '/result*' --exclude /.claude --exclude /CLAUDE.md ./ artemis.jeiang.vpn:/tmp/ripper-{{file_name(justfile_directory())}}/
 	ssh artemis.jeiang.vpn "bash -c 'cd /tmp/ripper-{{file_name(justfile_directory())}} && nix develop path:. --command just {{target}}'"

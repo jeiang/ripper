@@ -133,7 +133,7 @@ pub fn run(
 
     let cutoff = match older_than {
         Some(span) => Some(
-            jiff::Zoned::now()
+            sys::now()
                 .checked_sub(span)
                 .map(|z| z.datetime())
                 .map_err(|e| e.to_string())?,

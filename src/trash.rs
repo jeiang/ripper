@@ -17,7 +17,7 @@ use rustix::io::Errno;
 use rustix::process::getuid;
 
 use crate::info::{self, Scope};
-use crate::mounts::{self, Mounts};
+use crate::mounts::{self, Mount, Mounts};
 use crate::sys::{self, Ident, Lock, Policy, Remove};
 
 /// A `.trashinfo` is capped here (docs/design.md invariant re: FIFO-safe
@@ -254,15 +254,18 @@ pub fn home_path() -> Result<PathBuf, String> {
     Ok(home.join(".local/share/Trash"))
 }
 
-/// Opens (and, if `create`, first makes) the home trash at `path`
-/// (`home_path()`'s result). The path is canonicalized so a symlinked
+/// Opens the home trash at `path` (`home_path()`'s result), and with `create`
+/// makes what is missing of it. The path is canonicalized so a symlinked
 /// `Trash` is followed -- unlike a topdir trash, this one is entirely under
 /// the user's own home directory tree, so following it is expected, not a
 /// hazard `O_NOFOLLOW` needs to guard against. Read-only commands pass
 /// `create: false` and get `Ok(None)` for a trash that does not exist yet.
 pub fn open_home(path: &Path, create: bool, uid: u32) -> io::Result<Option<Trash>> {
     if create {
-        ensure_home(path)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        mkdir_ignore_exists(CWD, path)?;
     }
     let canonical = match std::fs::canonicalize(path) {
         Ok(p) => p,
@@ -276,6 +279,10 @@ pub fn open_home(path: &Path, create: bool, uid: u32) -> io::Result<Option<Trash
     };
     if sys::stat_at(&dir, ".")?.uid != uid {
         return Ok(None);
+    }
+    if create {
+        mkdir_ignore_exists(&dir, "files")?;
+        mkdir_ignore_exists(&dir, "info")?;
     }
     // `path`'s own parent (`$XDG_DATA_HOME`), not `canonical`'s: the spec
     // resolves a relative `Path=` in the home trash against `$XDG_DATA_HOME`
@@ -294,19 +301,6 @@ pub fn open_home(path: &Path, create: bool, uid: u32) -> io::Result<Option<Trash
     // all" to a read-only command, not a warning-worthy oddity. Only one of
     // the two missing is never silenced by `missing_ok` (see `finish_open`).
     finish_open(dir, Scope::Home, canonical, base, true)
-}
-
-/// `create_dir_all($XDG_DATA_HOME)`, then `mkdirat` `Trash`, `files` and
-/// `info` with mode 0700 (`EEXIST` ignored throughout).
-fn ensure_home(path: &Path) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    mkdir_ignore_exists(CWD, path)?;
-    let dir = sys::open_dir(CWD, path)?;
-    mkdir_ignore_exists(&dir, "files")?;
-    mkdir_ignore_exists(&dir, "info")?;
-    Ok(())
 }
 
 fn mkdir_ignore_exists(d: impl AsFd, n: impl rustix::path::Arg) -> io::Result<()> {
@@ -349,7 +343,7 @@ pub fn open_trash(path: &Path, base: &Path, uid: u32) -> io::Result<Option<Trash
 /// means: `Ok(None)` (ordinary, silent -- see `open_home`'s caller) or a
 /// warning-worthy `Err` (see `open_trash`'s caller, which always passes
 /// `false`). Exactly one of the two missing is never silent, `missing_ok`
-/// or not: that is corruption (e.g. a crash between `ensure_home()`'s two
+/// or not: that is corruption (e.g. a crash between `open_home()`'s two
 /// `mkdirat` calls), not "no trash dir yet", and it can hide real trashed
 /// data if swallowed.
 fn finish_open(
@@ -400,24 +394,26 @@ fn finish_open(
     }))
 }
 
-/// The home trash first, then `.Trash/$uid` and `.Trash-$uid` at each mount
-/// point (skipping `autofs`: a lookup inside one starts an automount).
+/// Adds `.Trash/$uid` and `.Trash-$uid` at the mount points of `ms` to `out`
+/// (skipping `autofs`: a lookup inside one starts an automount).
 /// Deduplicated by the trash dir's `(dev, ino)`; the first path seen wins.
-#[allow(clippy::ptr_arg)]
-pub fn discover(home: Option<Trash>, ms: &Mounts, uid: u32, warn: &mut Vec<String>) -> Vec<Trash> {
-    let mut out: Vec<Trash> = home.into_iter().collect();
-    for m in ms.iter().filter(|m| m.fstype.as_bytes() != b"autofs") {
+pub fn discover<'a>(
+    out: &mut Vec<Trash>,
+    ms: impl Iterator<Item = &'a Mount>,
+    uid: u32,
+    warn: &mut Vec<String>,
+) {
+    for m in ms.filter(|m| m.fstype.as_bytes() != b"autofs") {
         let admin = m.point.join(".Trash");
         if sys::stat_at(CWD, &admin).is_ok_and(|a| a.is_dir() && a.sticky()) {
             let candidate = admin.join(uid.to_string());
             let result = open_trash(&candidate, &m.point, uid);
-            push_new(&mut out, result, &candidate, warn);
+            push_new(out, result, &candidate, warn);
         }
         let user_path = m.point.join(format!(".Trash-{uid}"));
         let result = open_trash(&user_path, &m.point, uid);
-        push_new(&mut out, result, &user_path, warn);
+        push_new(out, result, &user_path, warn);
     }
-    out
 }
 
 fn push_new(
@@ -460,18 +456,18 @@ pub(crate) fn reread_info(t: &Trash, name: &OsStr) -> Option<(Ident, Vec<u8>)> {
         Mode::empty(),
     )
     .ok()?;
-    let id = sys::ident(&fd).ok()?;
-    let mut file = std::fs::File::from(fd);
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_INFO_SIZE {
+    let meta = sys::stat_fd(&fd).ok()?;
+    let id = meta.id;
+    if !meta.is_reg() || meta.size > MAX_INFO_SIZE {
         return Some((id, Vec::new()));
     }
-    // `meta.len()` above is only a fast path: a writer with access to this
+    // `meta.size` above is only a fast path: a writer with access to this
     // topdir's info/ can grow the file between that fstat and the read
     // below (docs/design.md invariant 6), so the read itself stays capped
     // too, rather than trusting the size fstat reported.
-    let mut buf = Vec::new();
-    (&mut file)
+    // 32 spare bytes let `read_to_end` find the end without growing `buf`.
+    let mut buf = Vec::with_capacity(meta.size as usize + 32);
+    std::fs::File::from(fd)
         .take(MAX_INFO_SIZE + 1)
         .read_to_end(&mut buf)
         .ok()?;
@@ -504,7 +500,7 @@ fn local_ctime(m: &sys::Meta) -> civil::DateTime {
     let (secs, nanos) = m.ctime;
     jiff::Timestamp::new(secs, nanos as i32)
         .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
-        .to_zoned(jiff::tz::TimeZone::system())
+        .to_zoned(sys::LOCAL_ZONE.clone())
         .datetime()
 }
 
@@ -519,7 +515,8 @@ pub fn load_all(ms: &Mounts, uid: u32) -> Result<(Vec<Trash>, Contents), String>
         warn.push(format!("skipping {}: {e}", home_path.display()));
         None
     });
-    let trashes = discover(home, ms, uid, &mut warn);
+    let mut trashes = Vec::from_iter(home);
+    discover(&mut trashes, ms.iter(), uid, &mut warn);
     let mut contents = load(&trashes);
     warn.append(&mut contents.warnings);
     contents.warnings = warn;
@@ -604,12 +601,13 @@ fn load_info_entry(
     c: &mut Contents,
     paired: &mut HashSet<OsString>,
 ) {
-    let Ok(info_lstat) = sys::stat_at(&t.info, info_file_name(name)) else {
-        return; // raced away since read_names
-    };
-    let files_meta = sys::stat_at(&t.files, name);
-    match files_meta {
+    let lstat_info = || sys::stat_at(&t.info, info_file_name(name));
+    let entry_meta = match sys::stat_at(&t.files, name) {
+        Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
+            let Ok(info_lstat) = lstat_info() else {
+                return; // raced away since read_names
+            };
             c.dangling.push(Dangling {
                 trash: idx,
                 name: name.to_owned(),
@@ -619,10 +617,11 @@ fn load_info_entry(
             return;
         }
         Err(_) => return, // some other stat error: leave unpaired, try again next time
-        Ok(_) => {}
-    }
-    let entry_meta = files_meta.unwrap();
+    };
     let Some((info_id, bytes)) = reread_info(t, name) else {
+        let Ok(info_lstat) = lstat_info() else {
+            return; // raced away since read_names
+        };
         // files/NAME is confirmed present (above), so this is not a race:
         // the info exists (the lstat above found it) but cannot be opened
         // at all (ELOOP: a symlink; EACCES: unreadable). Record it as an

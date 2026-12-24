@@ -7,6 +7,23 @@ and `rip` uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-24
+
+### Changed
+
+- Trashing is faster. With 80 mounts, one file takes less than half as long,
+  1000 files take about a third less time, and 1000 files on another filesystem
+  a tenth of the time.
+- `restore` and `purge` of 1000 paths take a third to a half less time, and
+  `list`, `undo` and `empty` read a large trash faster.
+- Trashing a file warns about damaged trash directories only on the filesystems
+  that its path runs through.
+
+### Fixed
+
+- Trashing works when the home trash is a symlink, instead of failing with "Not
+  a directory".
+
 ## [1.0.1] - 2026-11-06
 
 ### Changed

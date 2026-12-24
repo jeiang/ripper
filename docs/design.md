@@ -111,11 +111,13 @@ Each item here is a deliberate choice, reversible if it causes trouble:
   before either is created). Exactly one of the two missing is corruption,
   not impermanence: it warns and is skipped, the same as a topdir trash
   missing one of them, instead of silently hiding real trashed data.
+- **Home trash: symlink.** A home trash that is a symlink (impermanence's
+  "symlink" method) is followed. A topdir trash never is.
 - **Home trash: relative `Path=` base.** A relative `Path=` in the home
   trash resolves against `$XDG_DATA_HOME` itself, not the canonicalized
-  `Trash` directory's parent. This only differs when `Trash` is a symlink
-  (impermanence's "symlink" method): resolving against the symlink's target
-  instead would misplace `restore`/`undo`'s output.
+  `Trash` directory's parent. This only differs when `Trash` is a symlink:
+  resolving against the symlink's target instead would misplace
+  `restore`/`undo`'s output.
 
 ## 2. CLI parsing
 
@@ -258,6 +260,16 @@ untouched with a clear warning instead. An operand whose *own* mount is
 read-only is refused outright instead, the way `rm` is: it is never routed
 around through the copy fallback, since the mount that would not let it be
 overwritten will not let it be deleted either.
+
+A put looks for topdir trashes only on the filesystems that its operand's path
+runs through. No other trash can hold the operand, and one below it is behind a
+mount point, which is refused anyway. So a put warns only about damaged trash
+dirs there; the other commands look at every mount point.
+
+Operands that follow each other and name the same directory share what rip found
+out about it: its open fd, the trash it may lie in, its route to the home trash
+and its topdir trash. Before each operand rip checks that the name still leads
+to that directory and that it has not moved; if not, it opens the name anew.
 
 Opening or creating a topdir trash (`.Trash`, `.Trash-$uid`, its own
 `files/`/`info/`) is entirely fd-relative and `O_NOFOLLOW` throughout, never
@@ -422,6 +434,8 @@ is mid-deletion through an open fd.
 | A read-only mount routed around through a writable alias | Refused up front (`own.ro`); `route()` skips a read-only candidate | `read_only_mount_is_refused_not_routed_around` |
 | An operand inside a trash discovery skipped (missing `info/`) reused | `topdir_trash`'s own inside-trash check, not only discovery's | `skipped_half_trash_is_still_refused_not_repaired_and_reused` |
 | `rip dir dir/f` moves `f` out of the trashed item | Each operand resolved just before it moves | `parent_then_child` |
+| What rip knows of one operand's directory is used for another | `Parent::is_current` | `operands_of_several_directories`, `link_changed_between_operands` |
+| An operand inside a trash, across a mount point, is trashed again | `open_parent` searches every filesystem along the path | `refused_inside_a_trash_across_a_mount` |
 | Source deleted before the copy is complete and durable | Box, then reserve, publish, `syncfs`, then removal | `copy_rollback_unreadable_file`, `copy_rollback_when_the_reservation_fails`, `ephemeral_root_copies` |
 | A source entry changed during the copy is deleted | Manifest keyed by path, verified against the finished copy (`verify_copy`) | `remove_tree` manifest units; `Manifest`/`verify_copy` unit tests |
 | A hard-linked tree is reported as changed | mtime, not ctime | `copy_hardlinked_tree`; hard-link unit |
@@ -485,7 +499,8 @@ from a single process, or a scope well beyond "small and direct":
 src/main.rs     CLI types, argv pre-scan, config, prompts, display helpers, Cx, dispatch, exit codes
 src/mounts.rs   [pure] mountinfo parser, FsId, path translation, mount refusals, route candidates
 src/sys.rs      Dev/Ident/Meta, statx, open helpers, fd_path, rename_noreplace, lock, route, walk,
-                remove_tree, cp_archive, make_box and its StagingBox guard, syncfs, raise_nofile
+                remove_tree, cp_archive, make_box and its StagingBox guard, syncfs, the local time
+                zone, raise_nofile
 src/info.rs     [pure] .trashinfo encode/parse, Path= codec, dates, Scope, original()/path_field(), collision names
 src/trash.rs    Trash, home trash, discovery, load, Reserved guard, staging, tombstones, delete_batch, discard_verified
 src/put.rs      rip FILE...: resolution, refusals, choose(), topdir trash, rename, copy fallback

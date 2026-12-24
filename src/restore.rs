@@ -283,7 +283,13 @@ fn select<'a>(
                 out.push(t);
                 continue;
             }
-            let matches: Vec<&Item> = c.items.iter().filter(|i| i.original == abs).collect();
+            // As bytes: comparing components is most of what a long list of
+            // operands costs, and both are already normalized.
+            let matches: Vec<&Item> = c
+                .items
+                .iter()
+                .filter(|i| i.original.as_os_str() == abs.as_os_str())
+                .collect();
             match matches.len() {
                 0 => {
                     return Err(format!(

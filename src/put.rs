@@ -15,7 +15,7 @@ use rustix::io::Errno;
 
 use crate::info::{self, Scope};
 use crate::mounts::{self, FsId, Mount, Mounts};
-use crate::sys::{self, Check, Dev, Lock, Meta, Policy, Removal, Remove};
+use crate::sys::{self, Check, Dev, Ident, Lock, Meta, Policy, Removal, Remove};
 use crate::trash::{self, Trash};
 use crate::{Cx, Fallback, confirm, escape, human};
 
@@ -173,7 +173,7 @@ impl From<&str> for TopdirErr {
 /// Opens or creates the topdir trash for `src` (already known, by `choose`,
 /// to need one), reached through mount `own`. Nothing is created until the
 /// mount-id and subvolume checks below pass (docs/design.md §3.1).
-/// `path` is the operand's own resolved path: `Session::inside_trash` only
+/// `path` is the operand's own resolved path: `put_in` only
 /// refuses a path inside a trash discovery could actually open, so this
 /// checks it again here, against whichever directory is about to be used or
 /// repaired -- catching a trash discovery skipped with a warning (e.g. its
@@ -307,17 +307,55 @@ pub fn topdir_trash(own: &Mount, src: &Meta, uid: u32, path: &Path) -> Result<Tr
 // ---------------------------------------------------------------------------
 
 /// One `rip FILE...` invocation: the home trash (always `trashes[0]`) plus
-/// every topdir trash discovered up front or created by a later operand, one
-/// `DeletionDate` shared by the whole batch, and the home trash's own
+/// every topdir trash on a filesystem in `searched` or created by an operand,
+/// one `DeletionDate` shared by the whole batch, and the home trash's own
 /// placement identity (`choose()`'s `home_dev`/`home_fs`).
 struct Session {
     trashes: Vec<Trash>,
+    searched: Vec<FsId>,
     home_dev: Dev,
     home_fs: FsId,
     /// The home trash's `files/`, as a path (used to route a rename through
     /// a shared mount alongside the source's own path).
     home_files: PathBuf,
     date: civil::DateTime,
+    /// The last operand's.
+    parent: Option<Parent>,
+}
+
+/// The directory an operand is in, kept open for the next operand: those of
+/// one command mostly share it.
+struct Parent {
+    /// As the operand names it.
+    arg: PathBuf,
+    fd: OwnedFd,
+    id: Ident,
+    /// Its canonical path in this namespace.
+    path: PathBuf,
+    /// The trash dir that it is or lies inside, by `(dev, ino)`.
+    trash: Option<PathBuf>,
+    /// It and the home trash's `files/` through one mount, once a rename
+    /// needed them.
+    route: Option<(OwnedFd, OwnedFd)>,
+    /// The trash of its topdir, an index into `Session::trashes`, once an
+    /// operand went there.
+    topdir: Option<usize>,
+}
+
+impl Parent {
+    /// Whether `path` leads to it now.
+    fn is_at(&self, path: &Path) -> bool {
+        sys::stat(path).is_ok_and(|m| m.id == self.id)
+    }
+
+    /// Whether `Session::open_parent` would find the same directory in the
+    /// same place for `arg`: `arg` may lead through a symlink.
+    fn is_current(&self, arg: &Path) -> bool {
+        self.arg == arg
+            && self.is_at(arg)
+            && sys::fd_path(&self.fd).is_ok_and(|p| p == self.path)
+            && self.is_at(&self.path)
+    }
 }
 
 impl Session {
@@ -339,18 +377,14 @@ impl Session {
             })?;
         let home_files = home.path.join("files");
 
-        let mut warn = Vec::new();
-        let trashes = trash::discover(Some(home), &cx.mounts, cx.uid, &mut warn);
-        for w in &warn {
-            eprintln!("rip: {w}");
-        }
-
         Ok(Session {
-            trashes,
+            trashes: vec![home],
+            searched: Vec::new(),
             home_dev,
             home_fs,
             home_files,
-            date: jiff::Zoned::now().datetime(),
+            date: sys::now().datetime(),
+            parent: None,
         })
     }
 
@@ -358,29 +392,57 @@ impl Session {
         &self.trashes[0]
     }
 
-    /// Adds a newly created topdir trash, so a later operand's refusal
-    /// checks (`inside_trash`/`contains_trash`) see it too.
-    fn add(&mut self, t: Trash) -> &Trash {
-        self.trashes.push(t);
-        self.trashes.last().expect("just pushed")
+    /// Finds the topdir trashes on filesystem `fs`, once.
+    fn search(&mut self, cx: &Cx, fs: FsId) {
+        if self.searched.contains(&fs) {
+            return;
+        }
+        self.searched.push(fs);
+        let mut warn = Vec::new();
+        let ms = cx.mounts.iter().filter(|m| m.fs == fs);
+        trash::discover(&mut self.trashes, ms, cx.uid, &mut warn);
+        for w in &warn {
+            eprintln!("rip: {w}");
+        }
     }
 
-    /// A trash dir whose own (dev, ino) matches `path` itself or one of its
-    /// ancestors -- `path` is the trash dir itself, or lies inside it
-    /// (docs/design.md §1).
-    fn inside_trash(&self, path: &Path) -> Option<&Path> {
-        let leaf = sys::stat_at(CWD, path).ok().map(|m| m.id);
-        let ancestor_ids = path
-            .parent()
-            .into_iter()
-            .flat_map(Path::ancestors)
-            .filter_map(|a| sys::stat(a).ok().map(|m| m.id));
-        for id in leaf.into_iter().chain(ancestor_ids) {
-            if let Some(t) = self.trashes.iter().find(|t| t.id.same_file(&id)) {
-                return Some(&t.path);
-            }
+    /// Adds a newly created topdir trash, so a later operand's refusal
+    /// checks (`trash_at`/`contains_trash`) see it too. Returns its index.
+    fn add(&mut self, t: Trash) -> usize {
+        self.trashes.push(t);
+        self.trashes.len() - 1
+    }
+
+    /// The path of the trash dir that is the directory `id`, if one is.
+    fn trash_at(&self, id: Ident) -> Option<&Path> {
+        let t = self.trashes.iter().find(|t| t.id.same_file(&id))?;
+        Some(&t.path)
+    }
+
+    fn open_parent(&mut self, cx: &Cx, arg: PathBuf) -> Result<Parent, PutErr> {
+        let fd = sys::open_path(CWD, &arg)?; // O_PATH|O_DIRECTORY: follows symlinks in the parent, as rm does
+        let mut p = Parent {
+            arg,
+            id: sys::ident(&fd)?,
+            path: sys::fd_path(&fd)?,
+            fd,
+            trash: None,
+            route: None,
+            topdir: None,
+        };
+        if !p.is_at(&p.path) {
+            return Err("its parent directory moved while trashing".into());
         }
-        None
+        // Not only its own: that may be mounted inside a trash.
+        for m in cx.mounts.iter().filter(|m| p.path.starts_with(&m.point)) {
+            self.search(cx, m.fs);
+        }
+        p.trash = p
+            .path
+            .ancestors()
+            .find_map(|a| self.trash_at(sys::stat(a).ok()?.id))
+            .map(Path::to_path_buf);
+        Ok(p)
     }
 
     /// A trash dir found under `path`, comparing filesystem-internal paths
@@ -599,14 +661,27 @@ fn split_arg(arg: &Path) -> Result<(PathBuf, OsString, bool), PutErr> {
 
 fn put_one(cx: &Cx, opts: &PutOpts, s: &mut Session, arg: &Path) -> Result<Done, PutErr> {
     let (parent, name, slash) = split_arg(arg)?;
-    let pfd = sys::open_path(CWD, &parent)?; // O_PATH|O_DIRECTORY: follows symlinks in the parent, as rm does
-    let pid = sys::ident(&pfd)?;
-    let dir = sys::fd_path(&pfd)?; // canonical path to the parent in this namespace
-    if !sys::stat(&dir).is_ok_and(|m| m.id == pid) {
-        return Err("its parent directory moved while trashing".into());
-    }
-    let path = dir.join(&name);
-    let st = sys::stat_at(&pfd, &name)?; // lstat: a symlink is trashed as a link
+    let mut p = match s.parent.take().filter(|p| p.is_current(&parent)) {
+        Some(p) => p,
+        None => s.open_parent(cx, parent)?,
+    };
+    let done = put_in(cx, opts, s, &mut p, arg, &name, slash);
+    s.parent = Some(p);
+    done
+}
+
+/// Trashes `name` in directory `p`. `arg` is the whole operand.
+fn put_in(
+    cx: &Cx,
+    opts: &PutOpts,
+    s: &mut Session,
+    p: &mut Parent,
+    arg: &Path,
+    name: &OsStr,
+    slash: bool,
+) -> Result<Done, PutErr> {
+    let path = p.path.join(name);
+    let st = sys::stat_at(&p.fd, name)?; // lstat: a symlink is trashed as a link
     if slash && !st.is_dir() {
         return Err(if st.is_symlink() {
             "'X/' names a symbolic link; to trash the link, drop the trailing '/'"
@@ -631,7 +706,7 @@ fn put_one(cx: &Cx, opts: &PutOpts, s: &mut Session, arg: &Path) -> Result<Done,
     if let Some(why) = mounts::mount_conflict(&cx.mounts, own, &path, st.is_mount_root()) {
         return Err(format!("it {why}; not trashing it").into());
     }
-    if let Some(t) = s.inside_trash(&path) {
+    if let Some(t) = s.trash_at(st.id).or(p.trash.as_deref()) {
         return Err(format!(
             "it is inside the trash at {}; use `rip purge` to delete it",
             t.display()
@@ -649,9 +724,13 @@ fn put_one(cx: &Cx, opts: &PutOpts, s: &mut Session, arg: &Path) -> Result<Done,
     let date = s.date;
     let why = match choose(st.id.dev, own.fs, s.home_dev, s.home_fs) {
         Choice::Home => {
-            match sys::route(&cx.mounts, &dir, pid, &s.home_files, s.home().files_id)? {
-                Some((from, to)) => match move_in(s.home(), &from, &name, &to, &path, date) {
-                    Ok(n) => return Ok(Done::Moved(s.home().path.join("files").join(n))),
+            let home = s.home();
+            if p.route.is_none() {
+                p.route = sys::route(&cx.mounts, &p.path, p.id, &s.home_files, home.files_id)?;
+            }
+            match &p.route {
+                Some((from, to)) => match move_in(home, from, name, to, &path, date) {
+                    Ok(n) => return Ok(Done::Moved(home.path.join("files").join(n))),
                     Err(e) if e.raw_os_error() == Some(Errno::XDEV.raw_os_error()) => {
                         "the rename crossed a filesystem boundary"
                     }
@@ -660,23 +739,35 @@ fn put_one(cx: &Cx, opts: &PutOpts, s: &mut Session, arg: &Path) -> Result<Done,
                 None => "no mount shows both it and the home trash",
             }
         }
-        Choice::Topdir => match topdir_trash(own, &st, cx.uid, &path) {
-            Ok(t) => {
-                let t = s.add(t);
-                match move_in(t, &pfd, &name, &t.files, &path, date) {
-                    Ok(n) => return Ok(Done::Moved(t.path.join("files").join(n))),
-                    Err(e) if e.raw_os_error() == Some(Errno::XDEV.raw_os_error()) => {
-                        "the rename crossed a filesystem boundary"
+        Choice::Topdir => {
+            let is_current = |t: &Trash| {
+                t.id.mnt == own.id
+                    && t.id.dev == st.id.dev
+                    && sys::stat_at(CWD, t.path.join("files")).is_ok_and(|m| m.id == t.files_id)
+            };
+            let found = match p.topdir.filter(|&i| is_current(&s.trashes[i])) {
+                Some(i) => Ok(i),
+                None => topdir_trash(own, &st, cx.uid, &path).map(|t| s.add(t)),
+            };
+            match found {
+                Ok(i) => {
+                    p.topdir = Some(i);
+                    let t = &s.trashes[i];
+                    match move_in(t, &p.fd, name, &t.files, &path, date) {
+                        Ok(n) => return Ok(Done::Moved(t.path.join("files").join(n))),
+                        Err(e) if e.raw_os_error() == Some(Errno::XDEV.raw_os_error()) => {
+                            "the rename crossed a filesystem boundary"
+                        }
+                        Err(e) => return Err(e.into()),
                     }
-                    Err(e) => return Err(e.into()),
                 }
+                Err(TopdirErr::Refuse(msg)) => return Err(msg.into()),
+                Err(TopdirErr::Unusable(msg)) => leak(msg),
             }
-            Err(TopdirErr::Refuse(msg)) => return Err(msg.into()),
-            Err(TopdirErr::Unusable(msg)) => leak(msg),
-        },
+        }
         Choice::Fallback(why) => why,
     };
-    copy_to_home(cx, opts, s, &pfd, &name, &path, &st, why)
+    copy_to_home(cx, opts, s, &p.fd, name, &path, &st, why)
 }
 
 // ---------------------------------------------------------------------------

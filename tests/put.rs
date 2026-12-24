@@ -7,6 +7,7 @@
 mod common;
 
 use std::ffi::OsStr;
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
@@ -109,6 +110,27 @@ fn downloads_via_persist() {
     );
     let info = read_info(&trash.join("info/x.trashinfo"));
     assert!(info.contains("Path=/home/u/Downloads/x"), "{info}");
+}
+
+/// impermanence's "symlink" method: the home trash links into the persistent
+/// subvolume.
+#[test]
+fn symlinked_home_trash_is_followed() {
+    let mut sandbox = Sandbox::artemis();
+    sandbox.without("/home/u/.local/share/Trash");
+    let share = sandbox.host("/home/u/.local/share");
+    std::fs::create_dir_all(&share).unwrap();
+    std::os::unix::fs::symlink("/persist/u/.local/share/Trash", share.join("Trash")).unwrap();
+    let target = sandbox.host("/home/u/Downloads").join("x");
+    std::fs::write(&target, b"hello").unwrap();
+    let before = inode(&target);
+
+    assert_ok(&sandbox.rip("/home/u/Downloads", &["x"]));
+    let trash = sandbox.host("/persist").join("u/.local/share/Trash");
+    assert_eq!(inode(&trash.join("files/x")), before, "must be a rename");
+
+    assert_ok(&sandbox.rip("/home/u/Downloads", &["undo"]));
+    assert_eq!(inode(&target), before);
 }
 
 #[test]
@@ -333,6 +355,25 @@ fn skipped_half_trash_is_still_refused_not_repaired_and_reused() {
         !trash_dir.join("files/foo~1").exists(),
         "must not have been re-trashed into the same directory"
     );
+}
+
+#[test]
+fn refused_inside_a_trash_across_a_mount() {
+    let mut sandbox = Sandbox::artemis();
+    let uid = getuid().as_raw();
+    let trash = sandbox.host("/mnt/other").join(format!(".Trash-{uid}"));
+    std::fs::create_dir_all(trash.join("files/m")).unwrap();
+    std::fs::create_dir(trash.join("info")).unwrap();
+    let side = sandbox.host("/mnt/side");
+    std::fs::write(side.join("f"), b"x").unwrap();
+    let inside = format!("/mnt/other/.Trash-{uid}/files/m");
+    sandbox.bind(side.clone(), &inside);
+
+    let out = sandbox.rip(&inside, &["f"]);
+    assert_fail(&out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("it is inside the trash at"), "{stderr}");
+    assert!(side.join("f").is_file());
 }
 
 #[test]
@@ -886,6 +927,98 @@ fn refusals() {
         "the host tree must stay byte-identical"
     );
     assert!(sandbox.host("/home/u/Downloads").join("realdir").is_dir());
+}
+
+/// Operands that follow each other in one directory share its open fd, route
+/// and topdir trash. The next directory must not.
+#[test]
+fn operands_of_several_directories() {
+    let uid = getuid().as_raw();
+    let sandbox = Sandbox::artemis();
+    let down = sandbox.host("/home/u/Downloads");
+    let docs = sandbox.host("/home/u/Documents");
+    let other = sandbox.host("/mnt/other");
+    std::fs::create_dir(other.join("sub")).unwrap();
+    for (dir, name) in [
+        (&down, "a"),
+        (&down, "b"),
+        (&docs, "c"),
+        (&other, "d"),
+        (&other, "sub/e"),
+        (&other, "sub/f"),
+        (&docs, "g"),
+    ] {
+        std::fs::write(dir.join(name), name).unwrap();
+    }
+
+    assert_ok(&sandbox.rip(
+        "/home/u/Downloads",
+        &[
+            "a",
+            "b",
+            "../Documents/c",
+            "/mnt/other/d",
+            "/mnt/other/sub/e",
+            "/mnt/other/sub/f",
+            "../Documents/g",
+        ],
+    ));
+
+    let home = sandbox.host("/home/u/.local/share/Trash");
+    let topdir = other.join(format!(".Trash-{uid}"));
+    for (trash, name, path) in [
+        (&home, "a", "/home/u/Downloads/a"),
+        (&home, "b", "/home/u/Downloads/b"),
+        (&home, "c", "/home/u/Documents/c"),
+        (&topdir, "d", "d"),
+        (&topdir, "e", "sub/e"),
+        (&topdir, "f", "sub/f"),
+        (&home, "g", "/home/u/Documents/g"),
+    ] {
+        assert!(trash.join("files").join(name).is_file(), "{name}");
+        let info = read_info(&trash.join(format!("info/{name}.trashinfo")));
+        assert!(info.contains(&format!("Path={path}\n")), "{info}");
+    }
+}
+
+/// A name that leads elsewhere by the time of the next operand is followed
+/// there.
+#[test]
+fn link_changed_between_operands() {
+    let sandbox = Sandbox::artemis();
+    let base = sandbox.host("/home/u/Downloads");
+    let point_to = |dir: &str| {
+        let _ = std::fs::remove_file(base.join("link"));
+        std::os::unix::fs::symlink(dir, base.join("link")).unwrap();
+    };
+    for dir in ["one", "two"] {
+        std::fs::create_dir(base.join(dir)).unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(base.join(dir).join(name), dir).unwrap();
+        }
+    }
+    point_to("one");
+
+    let mut rip = sandbox.spawn_tty("/home/u/Downloads", &["-i", "link/a", "link/b"]);
+    let mut stdout = rip.stdout.take().unwrap();
+    let mut seen = Vec::new();
+    while !seen.ends_with(b"[y/N] ") {
+        let mut byte = [0];
+        stdout.read_exact(&mut byte).unwrap();
+        seen.extend(byte);
+    }
+    point_to("two");
+    rip.stdin.take().unwrap().write_all(b"y\ny\n").unwrap();
+    stdout.read_to_end(&mut seen).unwrap();
+    assert!(
+        rip.wait().unwrap().success(),
+        "{}",
+        String::from_utf8_lossy(&seen)
+    );
+
+    let files = sandbox.host("/home/u/.local/share/Trash/files");
+    assert_eq!(std::fs::read(files.join("a")).unwrap(), b"one");
+    assert_eq!(std::fs::read(files.join("b")).unwrap(), b"two");
 }
 
 #[test]

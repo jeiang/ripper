@@ -12,7 +12,10 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::LazyLock;
 
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, Zoned};
 use rustix::fs::{
     self, Access, AtFlags, CWD, Mode, OFlags, RenameFlags, StatxAttributes, StatxFlags, mkdirat,
     openat, renameat, renameat_with, unlinkat,
@@ -118,14 +121,15 @@ pub fn stat_at(d: impl AsFd, n: impl Arg) -> io::Result<Meta> {
     Ok(to_meta(x))
 }
 
-/// The identity of `fd` itself (like `fstat`), for any fd type.
-pub fn ident(fd: impl AsFd) -> io::Result<Ident> {
+/// `fstat`, for any fd type.
+pub fn stat_fd(fd: impl AsFd) -> io::Result<Meta> {
     let x = fs::statx(fd, "", AtFlags::EMPTY_PATH, statx_mask())?;
-    Ok(Ident {
-        dev: Dev(x.stx_dev_major, x.stx_dev_minor),
-        ino: x.stx_ino,
-        mnt: x.stx_mnt_id,
-    })
+    Ok(to_meta(x))
+}
+
+/// The identity of `fd` itself.
+pub fn ident(fd: impl AsFd) -> io::Result<Ident> {
+    Ok(stat_fd(fd)?.id)
 }
 
 /// `readlink /proc/self/fd/N`: the canonical path to `fd` in this namespace.
@@ -987,6 +991,22 @@ pub fn make_box<'a>(dir: BorrowedFd<'a>, prefix: &str, mnt: u64) -> io::Result<S
 
 pub fn syncfs(fd: impl AsFd) -> io::Result<()> {
     Ok(fs::syncfs(fd)?)
+}
+
+/// The local time zone. Without `TZ` this reads `/etc/localtime` itself:
+/// `TimeZone::system` first lists every zone there is, which takes longer than
+/// everything else in a put.
+pub static LOCAL_ZONE: LazyLock<TimeZone> = LazyLock::new(|| {
+    let read = || TimeZone::tzif("Local", &std::fs::read("/etc/localtime").ok()?).ok();
+    match std::env::var_os("TZ") {
+        None => read().unwrap_or_else(TimeZone::system),
+        Some(_) => TimeZone::system(),
+    }
+});
+
+/// Now, in the local time zone.
+pub fn now() -> Zoned {
+    Timestamp::now().to_zoned(LOCAL_ZONE.clone())
 }
 
 /// Sets the soft `RLIMIT_NOFILE` to the hard limit, so deep trees do not hit
