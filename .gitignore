@@ -1,4 +1,5 @@
 /target
+.blood/
 result
 result-*
 .direnv/

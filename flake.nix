@@ -69,6 +69,7 @@
           packages = with pkgs; [ cargo rustc clippy rustfmt rust-analyzer just actionlint ]
             # Editor language servers for the Nix, shell and TOML files.
             ++ [ nixd bash-language-server taplo ]
+            ++ [ (callPackage ./nix/blood.nix { }) ]
             # Sandbox tests: bwrap, btrfs subvolumes, `script` for terminals,
             # fish, fzf, and bash-completion for tests/completions.rs's
             # bash/zsh sandbox tests (zsh needs zsh/zpty and compinit; bash
