@@ -419,8 +419,9 @@ impl Sandbox {
         for p in ["/usr", "/bin", "/lib", "/lib64"] {
             c.args(["--ro-bind-try", p, p]);
         }
+        // RIP_BIN: the absolute path of another build to test, such as the one in blood/.
         c.arg("--ro-bind")
-            .arg(env!("CARGO_BIN_EXE_rip"))
+            .arg(std::env::var_os("RIP_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_rip").into()))
             .arg("/run/rip/bin/rip");
         c.arg("--ro-bind")
             .arg(&self.fakebin)
