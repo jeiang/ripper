@@ -20,9 +20,9 @@ pub fn load_config(named: Option<std.bytes.Bytes>) -> Config needs { World } fai
     let path = if named is .Some(n) { n.clone() } else { join(base, b"ripper/config.toml") }
     let text = read_file(path) catch { e => {
         if named is .None && e.is(std.os.ENOENT) { return Config { path } }
-        fail .Why("${std.text.from_utf8_lossy(path)}: $e")
+        fail .Why("${escape(path)}: $e")
     } }
-    read_config(path, text) catch { e => fail .Why("${std.text.from_utf8_lossy(path)}: $e") }
+    read_config(path, text) catch { e => fail .Why("${escape(path)}: $e") }
 }
 
 /// Reads TOML, as far as two settings go: comments, and `key = "value"` with either kind of quotes.

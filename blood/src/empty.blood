@@ -58,8 +58,10 @@ pub fn empty(c: Context, a: Args) -> bool needs { World } fails { Fault } {
 
     let cs = [Candidate { entry: k, date: all.entries[k].date, is_item: all.entries[k].original is .Some(_) } for k in 0..all.entries.len()]
     cs.sort_unstable_by { x, y =>
+        let by_date = y.date.cmp(x.date)
+        if by_date != .Equal { return by_date }
         let (p, q) = (all.entries[x.entry], all.entries[y.entry])
-        if p.date != q.date { q.date.cmp(p.date) } else if p.trash != q.trash { p.trash.cmp(q.trash) } else { std.bytes.cmp(all.view(p.name), all.view(q.name)) }
+        if p.trash == q.trash { std.bytes.cmp(all.view(p.name), all.view(q.name)) } else { p.trash.cmp(q.trash) }
     }
     // One that cannot be measured counts as empty. Deleting it will say why.
     let (from, size) = choose_doomed(cs, cutoff, a.max_size) { d =>

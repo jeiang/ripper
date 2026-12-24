@@ -66,10 +66,8 @@ pub fn run(words: [std.bytes.Bytes]) -> u8 needs { World } {
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     // Outside, since a layer can only need `std.Unsafe` where it is already there.
     provide { std.Unsafe } {
-        provide { Kernel, Child, std.os.FdAtSys, Os.Live } {
-            // Writing to a pipe that nobody reads fails then, and does not end rip half way through.
-            ignore_sigpipe()
-            Os.raise_files()
+        provide { Kernel, Child, std.os.FdAtSys, std.os.Libc, Os.Live } {
+            Os.prepare()
             run(std.os.args_bytes())
         }
     }

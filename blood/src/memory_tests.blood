@@ -1,0 +1,469 @@
+/// A kernel in memory, so that a test can run all of rip, stop it at any call, and look at what is left on the disk.
+namespace rip
+
+/// One place in a mounted volume.
+@derive(Copy, Eq)
+priv struct Spot { mnt: u64, node: u64 }
+
+priv struct Inode {
+    /// `st_mode`, with the type.
+    mode: u32
+    time: Stamp
+    /// What a file holds, or where a link leads.
+    data: std.bytes.Bytes
+    names: Vec<Name>
+}
+
+priv struct Name { name: std.bytes.Bytes, node: u64 }
+
+/// A filesystem. Its first node is its root.
+priv struct Volume {
+    nodes: Vec<Inode>
+    /// What is on the disk for sure: how it was at the last `syncfs`.
+    synced: Vec<Inode>
+}
+
+priv struct Placed { volume: u64, point: std.bytes.Bytes, on: Spot, ro: bool }
+
+priv struct Open {
+    spot: Spot
+    /// How far it was read or listed.
+    next: u64
+    /// What it holds, if it is no file on a volume.
+    text: Option<std.bytes.Bytes>
+    closed: bool = false
+}
+
+/// What happens when the calls that change something have been counted down.
+@derive(Copy, Eq)
+pub enum Trouble {
+    /// rip is killed: that call and every later one does nothing.
+    Stop
+    /// That one call fails with this error.
+    Fail(i32)
+}
+
+priv struct Memory {
+    volumes: Vec<Volume>
+    mounts: Vec<Placed>
+    open: Vec<Open>
+    cwd: std.bytes.Bytes
+    clock: i64 = 1_790_000_000
+    /// How many calls changed something.
+    changes: u64 = 0
+    trouble: Option<(u64, Trouble)> = .None
+    stopped: bool = false
+    /// What the picker answers.
+    picked: Ran
+    /// What someone else writes to files while rip copies.
+    meanwhile: Vec<(str, str)> = []
+}
+
+/// The root directory.
+priv const TOP: Spot = Spot { mnt: 1, node: 0 }
+priv const DIR: u32 = 0o040000
+priv const FILE: u32 = 0o100000
+priv const LINK: u32 = 0o120000
+priv const ME: u32 = 1000
+
+priv fn new_memory() -> Memory {
+    let m = Memory { volumes: [], mounts: [], open: [], cwd: bytes_of("/"), picked: Ran { code: .Some(130), how: "", said: std.bytes.Bytes.new() } }
+    m.place(b"/", false)
+    m
+}
+
+/// Mounts a new, empty volume.
+priv fn Memory.place(mut m: Memory, point: [u8], ro: bool) {
+    let on = if m.mounts.is_empty() { Spot { mnt: 0, node: 0 } } else { m.find(TOP, point, true) ?? Spot { mnt: 0, node: 0 } }
+    m.volumes.push(Volume { nodes: [m.new_node(DIR | 0o755)], synced: [] })
+    m.mounts.push(Placed { volume: m.volumes.len() - 1, point: copy_of(point), on, ro })
+    let last = m.volumes.len() - 1
+    m.volumes[last].synced = m.volumes[last].nodes.clone()
+}
+
+priv fn Memory.new_node(mut m: Memory, mode: u32) -> Inode {
+    m.clock += 1
+    Inode { mode, time: Stamp { sec: m.clock, nsec: 0 }, data: std.bytes.Bytes.new(), names: [] }
+}
+
+priv fn Memory.volume(m: Memory, at: Spot) -> u64 { m.mounts[at.mnt - 1].volume }
+
+priv fn Memory.node(m: Memory, at: Spot) -> view Inode from { m } { m.volumes[m.volume(at)].nodes[at.node] }
+
+priv fn Memory.is_dir(m: Memory, at: Spot) -> bool { m.node(at).mode & 0o170000 == DIR }
+
+/// Which place `name` has among the names in `dir`.
+priv fn Memory.index(m: Memory, dir: Spot, name: [u8]) -> Option<u64> { m.node(dir).names.find_index { n => n.name.view_of().eq(name) } }
+
+/// Where `path` leads from `dir`. Follows a link at its end only if `follow`.
+priv fn Memory.find(m: Memory, dir: Spot, path: [u8], follow: bool) -> Spot fails { Fault } {
+    let here = if path.starts_with(b"/") { TOP } else { dir }
+    let from: u64 = 0
+    while from < path.len() {
+        let to = std.bytes.find_byte(path, from, path.len(), '/')
+        let part = path[from..to]
+        from = to + 1
+        if !m.is_dir(here) { fail .Os(std.os.ENOTDIR) }
+        if part.is_empty() || part.eq(b".") { continue }
+        let k = m.index(here, part) ?? fail .Os(std.os.ENOENT)
+        let next = Spot { mnt: here.mnt, node: m.node(here).names[k].node }
+        if m.node(next).mode & 0o170000 == LINK && (follow || from <= path.len()) { next = m.find(here, m.node(next).data, true)? }
+        here = m.enter(next)
+    }
+    here
+}
+
+/// The root of the volume that is mounted at `at`, or `at`.
+priv fn Memory.enter(m: Memory, at: Spot) -> Spot {
+    for k in 1..m.mounts.len() { if m.mounts[k].on == at { return Spot { mnt: k + 1, node: 0 } } }
+    at
+}
+
+/// The directory that `path` is in, and its last part.
+priv fn Memory.find_parent(m: Memory, dir: Spot, path: [u8]) -> (Spot, std.bytes.Bytes) fails { Fault } {
+    let cut = std.bytes.rfind_byte(path, '/')
+    let up = match cut {
+        .Some(0) => TOP
+        .Some(k) => m.find(dir, path[..k], true)?
+        .None => dir
+    }
+    if !m.is_dir(up) { fail .Os(std.os.ENOTDIR) }
+    (up, copy_of(if cut is .Some(k) { path[k + 1..] } else { path }))
+}
+
+/// Where `at` is, as `/proc/self/fd` says it.
+priv fn Memory.path_of(m: Memory, at: Spot) -> std.bytes.Bytes {
+    if at.node == 0 { return m.mounts[at.mnt - 1].point.clone() }
+    let nodes = m.volumes[m.volume(at)].nodes.view_of()
+    for k in 0..nodes.len() {
+        for n in nodes[k].names { if n.node == at.node { return join(m.path_of(Spot { mnt: at.mnt, node: k }), n.name) } }
+    }
+    bytes_of("/(deleted)")
+}
+
+priv fn Memory.spot(m: Memory, dir: At) -> Spot fails { Fault } {
+    if dir is .Cwd { return m.find(TOP, m.cwd, true)? }
+    let fd = dir.raw().to_u64()
+    assert fd < m.open.len() && !m.open[fd].closed
+    m.open[fd].spot
+}
+
+/// Counts a call that changes something in `dir`, and has it fail if it is time.
+priv fn Memory.change(mut m: Memory, dir: Spot) fails { Fault } {
+    if m.stopped { fail .Os(std.os.EIO) }
+    if m.trouble is .Some((left, what)) {
+        if left == 0 {
+            m.trouble = .None
+            if what is .Fail(code) { fail .Os(code) }
+            m.stopped = true
+            fail .Os(std.os.EIO)
+        }
+        m.trouble = .Some((left - 1, what))
+    }
+    if m.mounts[dir.mnt - 1].ro { fail .Os(std.os.EROFS) }
+    m.changes += 1
+}
+
+/// Adds `node` to `dir` as `name`.
+priv fn Memory.put_node(mut m: Memory, dir: Spot, name: [u8], move node: Inode) -> Spot {
+    let v = m.volume(dir)
+    m.volumes[v].nodes.push(move node)
+    let k = m.volumes[v].nodes.len() - 1
+    m.volumes[v].nodes[dir.node].names.push(Name { name: copy_of(name), node: k })
+    Spot { mnt: dir.mnt, node: k }
+}
+
+priv fn Memory.make(mut m: Memory, dir: At, path: [u8], mode: u32) -> Spot fails { Fault } {
+    let (up, name) = m.find_parent(m.spot(dir)?, path)?
+    if name.is_empty() || m.index(up, name) is .Some(_) { fail .Os(std.os.EEXIST) }
+    m.change(up)?
+    m.put_node(up, name, m.new_node(mode))
+}
+
+priv fn Memory.meta(m: Memory, at: Spot) -> Meta {
+    let n = m.node(at)
+    let volume = m.volume(at)
+    let links: u32 = 0
+    for d in m.volumes[volume].nodes { for e in d.names { if e.node == at.node { links += 1 } } }
+    Meta {
+        file: FileId { dev: volume + 100, ino: at.node + 1 }, mnt: at.mnt, mode: n.mode, uid: ME, links, size: n.data.len()
+        mtime: n.time, ctime: n.time, flags: if at.node == 0 { 0x2000 } else { 0 }
+    }
+}
+
+priv fn Memory.keep_open(mut m: Memory, spot: Spot, move text: Option<std.bytes.Bytes>) -> std.os.Fd {
+    m.open.push(Open { spot, next: 0, text })
+    std.os.from_raw(m.open.len().to_i32() - 1)
+}
+
+priv fn Memory.open_at(mut m: Memory, dir: At, name: [u8], how: How) -> std.os.Fd fails { Fault } {
+    if name.eq(b"/proc/self/mountinfo") {
+        let text = std.bytes.Bytes.new()
+        for k in 0..m.mounts.len() {
+            let p = m.mounts[k]
+            let parent = if k == 0 { 0 } else { p.on.mnt }
+            text.push_str("${k + 1} $parent 0:${p.volume + 40} / ${escape(p.point)} ${if p.ro { "ro" } else { "rw" }},relatime - ext4 none rw\n")
+        }
+        return m.keep_open(TOP, .Some(text))
+    }
+    if how is .NewNote {
+        let spot = m.make(dir, name, FILE | 0o600)?
+        return m.keep_open(spot, .None)
+    }
+    let spot = m.find(m.spot(dir)?, name, how is .Pin | .File)?
+    let kind = m.node(spot).mode & 0o170000
+    if kind == LINK { fail .Os(std.os.ELOOP) }
+    if how is .Dir | .Pin | .PinDir && kind != DIR { fail .Os(std.os.ENOTDIR) }
+    m.keep_open(spot, .None)
+}
+
+priv fn Memory.remove(mut m: Memory, dir: At, path: [u8], is_dir: bool) fails { Fault } {
+    let (up, name) = m.find_parent(m.spot(dir)?, path)?
+    let k = m.index(up, name) ?? fail .Os(std.os.ENOENT)
+    let at = Spot { mnt: up.mnt, node: m.node(up).names[k].node }
+    if m.is_dir(at) != is_dir { fail .Os(if is_dir { std.os.ENOTDIR } else { std.os.EISDIR }) }
+    if m.mounts.any({ p => p.on == at }) { fail .Os(std.os.EBUSY) }
+    if !m.node(at).names.is_empty() { fail .Os(std.os.ENOTEMPTY) }
+    m.change(up)?
+    let v = m.volume(up)
+    let _ = try m.volumes[v].nodes[up.node].names.swap_remove(k)
+}
+
+priv fn Memory.move_name(mut m: Memory, from: At, name: [u8], to: At, new: [u8], fresh: bool) fails { Fault } {
+    let (a, old) = m.find_parent(m.spot(from)?, name)?
+    let (b, now) = m.find_parent(m.spot(to)?, new)?
+    if a.mnt != b.mnt { fail .Os(std.os.EXDEV) }
+    let k = m.index(a, old) ?? fail .Os(std.os.ENOENT)
+    // rip never replaces anything, so a test would never want it to work.
+    if m.index(b, now) is .Some(_) { fail .Os(std.os.EEXIST) }
+    assert fresh
+    m.change(b)?
+    let v = m.volume(a)
+    let node = m.node(a).names[k].node
+    let _ = try m.volumes[v].nodes[a.node].names.swap_remove(k)
+    m.volumes[v].nodes[b.node].names.push(Name { name: now, node })
+}
+
+/// Copies like `cp -a`, one entry after the other, so that it can be stopped in between.
+priv fn Memory.copy_tree(mut m: Memory, from: Spot, up: Spot, name: [u8]) fails { Fault } {
+    m.change(up)?
+    let old = m.node(from)
+    let to = m.put_node(up, name, Inode { mode: old.mode, time: old.time, data: old.data.clone(), names: [] })
+    for k in 0..m.node(from).names.len() {
+        let part = m.node(from).names[k].name.clone()
+        m.copy_tree(Spot { mnt: from.mnt, node: m.node(from).names[k].node }, to, part)?
+    }
+}
+
+priv fn Memory.duplicate(mut m: Memory, from: At, name: [u8], to: At, new: [u8]) fails { Fault } {
+    m.copy_tree(m.find(m.spot(from)?, name, false)?, m.spot(to)?, new)?
+    for (path, text) in m.meanwhile.clone() {
+        if (try m.find(TOP, path, true)) is .Ok(at) {
+            let v = m.volume(at)
+            m.volumes[v].nodes[at.node] = Inode { data: bytes_of(text), ..m.new_node(FILE | 0o644) }
+        } else { m.add(path, FILE | 0o644, text) }
+    }
+}
+
+priv fn Memory.stat(m: Memory, dir: At, name: [u8], follow: bool) -> Meta fails { Fault } { m.meta(m.find(m.spot(dir)?, name, follow)?) }
+
+priv fn Memory.read_link(m: Memory, path: [u8]) -> std.bytes.Bytes fails { Fault } { m.path_of(m.linked(path)?) }
+
+/// Which descriptor or file `/proc/self/fd/N` is.
+priv fn Memory.linked(m: Memory, path: [u8]) -> Spot fails { Fault } {
+    if !path.starts_with(b"/proc/self/fd/") { return m.find(TOP, path, true)? }
+    let i: u64 = 14
+    let fd = std.bytes.parse_u64(path, 10, mut i) ?? fail .Os(std.os.ENOENT)
+    m.open[fd].spot
+}
+
+/// Everything below `dir`, a line for each: its path, and what it holds.
+priv fn Memory.describe(m: Memory, dir: Spot, mut out: Vec<str>) {
+    for n in m.node(dir).names {
+        let at = m.enter(Spot { mnt: dir.mnt, node: n.node })
+        let path = escape(join(m.path_of(dir), n.name))
+        if m.is_dir(at) {
+            out.push("$path/")
+            m.describe(at, mut out)
+        } else { out.push("$path ${escape(m.node(at).data)}") }
+    }
+}
+
+priv fn Memory.close(mut m: Memory, fd: u64) {
+    assert !m.open[fd].closed
+    m.open[fd].closed = true
+}
+
+priv fn Memory.read(mut m: Memory, fd: At, mut into: std.bytes.Bytes, max: u64) -> u64 fails { Fault } {
+    let spot = m.spot(fd)?
+    let k = fd.raw().to_u64()
+    let from = m.open[k].next
+    let text = if m.open[k].text is .Some(t) { t.clone() } else { m.node(spot).data.clone() }
+    let to = std.num.min(text.len(), from + max)
+    into.push_bytes(text.view_range(from, to))
+    m.open[k].next = to
+    to - from
+}
+
+priv fn Memory.write(mut m: Memory, fd: At, bytes: [u8]) fails { Fault } {
+    let spot = m.spot(fd)?
+    m.change(spot)?
+    let v = m.volume(spot)
+    m.volumes[v].nodes[spot.node].data.push_bytes(bytes)
+}
+
+/// The next `linux_dirent64` records of `dir`, as many as fit into `room` bytes.
+priv fn Memory.list(mut m: Memory, dir: At, room: u64) -> std.bytes.Bytes fails { Fault } {
+    let spot = m.spot(dir)?
+    let k = dir.raw().to_u64()
+    let out = std.bytes.Bytes.new()
+    while m.open[k].next < m.node(spot).names.len() {
+        let n = m.node(spot).names[m.open[k].next]
+        let size = (19 + n.name.len() + 1 + 7) / 8 * 8
+        if out.len() + size > room { break }
+        let end = out.len() + size
+        out.push_u64_le(n.node + 1)
+        out.push_u64_le(0)
+        out.push_u16_le(size.to_u16())
+        out.push_byte((m.node(Spot { mnt: spot.mnt, node: n.node }).mode >> 12).to_u8())
+        out.push_bytes(n.name)
+        out.resize(end, 0)
+        m.open[k].next += 1
+    }
+    out
+}
+
+priv fn Memory.access(m: Memory, dir: At, name: [u8], mode: i32) fails { Fault } {
+    let at = m.find(m.spot(dir)?, name, true)?
+    if m.mounts[at.mnt - 1].ro && mode & 2 != 0 { fail .Os(std.os.EROFS) }
+    if (m.node(at).mode >> 6) & mode.to_u32() != mode.to_u32() { fail .Os(std.os.EACCES) }
+}
+
+priv fn Memory.chmod(mut m: Memory, path: [u8], mode: u32) fails { Fault } {
+    let at = m.linked(path)?
+    m.change(at)?
+    let v = m.volume(at)
+    m.volumes[v].nodes[at.node].mode = (m.node(at).mode & 0o170000) | mode
+}
+
+priv fn Memory.sync(mut m: Memory, fd: At) fails { Fault } {
+    let at = m.spot(fd)?
+    m.change(at)?
+    let v = m.volume(at)
+    m.volumes[v].synced = m.volumes[v].nodes.clone()
+}
+
+priv fn Memory.add_dir(mut m: Memory, path: str) {
+    for k in 1..path.len() + 1 {
+        if k < path.len() && path.byte(k) != '/' { continue }
+        let _ = try m.make(.Cwd, path[..k], DIR | 0o755)
+    }
+}
+
+priv fn Memory.add(mut m: Memory, path: str, mode: u32, data: str) {
+    let made = try m.make(.Cwd, path, mode)
+    assert made is .Ok(_)
+    if made is .Ok(at) {
+        let v = m.volume(at)
+        m.volumes[v].nodes[at.node].data = bytes_of(data)
+    }
+}
+
+priv fn Memory.list_all(m: Memory, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if (try m.find(TOP, path, true)) is .Ok(at) { m.describe(at, mut out) }
+    out.sort()
+    out
+}
+
+priv fn Memory.restart(mut m: Memory, lost: u64) {
+    m.stopped = false
+    m.trouble = .None
+    if lost > 0 { m.volumes[lost - 1].nodes = m.volumes[lost - 1].synced.clone() }
+}
+
+/// What a test does with the memory, besides running rip on it.
+pub shareable service Disk {
+    /// Makes a directory, and those above it.
+    fn add_dir(path: str);
+    fn add_file(path: str, text: str);
+    fn add_link(path: str, to: str);
+    /// Mounts a new volume at `path`.
+    fn add_volume(path: str, ro: bool);
+    fn go_to(path: str);
+    fn has(path: str) -> bool;
+    /// Everything below `path`, sorted.
+    fn list_all(path: str) -> Vec<str>;
+    /// How many calls changed something so far.
+    fn changes() -> u64;
+    /// Lets `after` more calls change something, and then makes trouble.
+    fn trouble(after: u64, what: Trouble);
+    /// Starts again after the trouble. The power went too, and volume `lost`, counted from 1, keeps only what was synced. 0 is none of them:
+    /// with journals of their own, one may have written what another had not.
+    fn restart(lost: u64);
+    /// Takes what is on the disks now as safely there.
+    fn sync_all();
+    /// Has someone else write `text` to `path` while rip copies.
+    fn write_meanwhile(path: str, text: str);
+    fn answer_picker(code: u8, said: str);
+    /// How many descriptors are open.
+    fn left_open() -> u64;
+}
+
+priv fn settled<T: ?Discard>(move r: Result<T, Fault>) -> T fails { Fault } {
+    match move r {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+pub layer Os.Memory: Os, Disk {
+    let state: std.sync.Shared<std.sync.Mutex<Memory>> = std.sync.Shared.new_mutex<Memory>(new_memory())
+    fn stat(dir: At, name: [u8]) -> Meta fails { Fault } { settled(state.with_mutex { mut m => try m.stat(dir, name, false) })? }
+    fn follow(path: [u8]) -> Meta fails { Fault } { settled(state.with_mutex { mut m => try m.stat(.Cwd, path, true) })? }
+    fn stat_open(fd: At) -> Meta fails { Fault } { settled(state.with_mutex { mut m => try m.stat(fd, b"", true) })? }
+    fn open(dir: At, name: [u8], how: How) -> std.os.Fd fails { Fault } { settled(state.with_mutex { mut m => try m.open_at(dir, name, how) })? }
+    fn open_below(dir: At, name: [u8], _beneath: bool) -> std.os.Fd fails { Fault } { settled(state.with_mutex { mut m => try m.open_at(dir, name, .Pin) })? }
+    fn close(move fd: std.os.Fd) {
+        let k = std.os.into_raw(move fd).to_u64()
+        state.with_mutex { mut m => m.close(k) }
+    }
+    fn read(fd: At, mut into: std.bytes.Bytes, max: u64) -> u64 fails { Fault } { settled(state.with_mutex { mut m => try m.read(fd, mut into, max) })? }
+    fn write(fd: At, bytes: [u8]) fails { Fault } { settled(state.with_mutex { mut m => try m.write(fd, bytes) })? }
+    fn list(dir: At, mut into: [u8]) -> u64 fails { Fault } {
+        let room = into.len()
+        let records = settled(state.with_mutex { mut m => try m.list(dir, room) })?
+        let _ = std.slice.copy_bytes(mut into[0..records.len()], records)
+        records.len()
+    }
+    fn mkdir(dir: At, name: [u8], mode: u32) fails { Fault } { let _ = settled(state.with_mutex { mut m => try m.make(dir, name, DIR | mode) })? }
+    fn unlink(dir: At, name: [u8]) fails { Fault } { settled(state.with_mutex { mut m => try m.remove(dir, name, false) })? }
+    fn rmdir(dir: At, name: [u8]) fails { Fault } { settled(state.with_mutex { mut m => try m.remove(dir, name, true) })? }
+    fn rename(from: At, name: [u8], to: At, new: [u8], fresh: bool) fails { Fault } { settled(state.with_mutex { mut m => try m.move_name(from, name, to, new, fresh) })? }
+    fn access(dir: At, name: [u8], mode: i32) fails { Fault } { settled(state.with_mutex { mut m => try m.access(dir, name, mode) })? }
+    fn chmod(path: [u8], mode: u32) fails { Fault } { settled(state.with_mutex { mut m => try m.chmod(path, mode) })? }
+    fn flock(_fd: At, _operation: i32) fails { Fault } {}
+    fn syncfs(fd: At) fails { Fault } { settled(state.with_mutex { mut m => try m.sync(fd) })? }
+    fn read_link(path: [u8]) -> std.bytes.Bytes fails { Fault } { settled(state.with_mutex { mut m => try m.read_link(path) })? }
+    fn cwd() -> std.bytes.Bytes fails { Fault } { state.with_mutex { mut m => m.cwd.clone() } }
+    fn uid() -> u32 { ME }
+    fn pid() -> i32 { 77 }
+    fn prepare() {}
+    fn copy(from: At, name: [u8], to: At, new: [u8]) fails { Fault } { settled(state.with_mutex { mut m => try m.duplicate(from, name, to, new) })? }
+    fn pick(_argv: Vec<std.bytes.Bytes>, _input: [u8]) -> Ran fails { Fault } { state.with_mutex { mut m => m.picked.clone() } }
+
+    fn add_dir(path: str) { state.with_mutex { mut m => m.add_dir(path) } }
+    fn add_file(path: str, text: str) { state.with_mutex { mut m => m.add(path, FILE | 0o644, text) } }
+    fn add_link(path: str, to: str) { state.with_mutex { mut m => m.add(path, LINK | 0o777, to) } }
+    fn add_volume(path: str, ro: bool) { state.with_mutex { mut m => m.place(path, ro) } }
+    fn go_to(path: str) { state.with_mutex { mut m => m.cwd = bytes_of(path) } }
+    fn has(path: str) -> bool { state.with_mutex { mut m => (try m.find(TOP, path, false)) is .Ok(_) } }
+    fn list_all(path: str) -> Vec<str> { state.with_mutex { mut m => m.list_all(path) } }
+    fn changes() -> u64 { state.with_mutex { mut m => m.changes } }
+    fn trouble(after: u64, what: Trouble) { state.with_mutex { mut m => m.trouble = .Some((after, what)) } }
+    fn restart(lost: u64) { state.with_mutex { mut m => m.restart(lost) } }
+    fn sync_all() { state.with_mutex { mut m => for v in mut m.volumes { v.synced = v.nodes.clone() } } }
+    fn write_meanwhile(path: str, text: str) { state.with_mutex { mut m => m.meanwhile.push((path.clone(), text.clone())) } }
+    fn answer_picker(code: u8, said: str) { state.with_mutex { mut m => m.picked = Ran { code: .Some(code), how: "", said: bytes_of(said) } } }
+    fn left_open() -> u64 { state.with_mutex { mut m => m.open.filter({ o => !o.closed }).len() } }
+}

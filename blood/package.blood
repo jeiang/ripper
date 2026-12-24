@@ -6,9 +6,9 @@ Package {
     toolchain: "0.0.21"
     ffi: Ffi {
         symbols: [
-            "chmod", "close", "faccessat", "fchmod", "flock", "getcwd", "getpid", "getrlimit", "getuid", "mkdirat", "openat", "pipe2"
+            "chmod", "close", "faccessat", "fcntl", "flock", "getcwd", "getpid", "getrlimit", "getuid", "mkdirat", "openat", "pipe2"
             "posix_spawn_file_actions_adddup2", "posix_spawn_file_actions_addopen", "posix_spawn_file_actions_destroy"
-            "posix_spawn_file_actions_init", "posix_spawnp", "read", "readlink", "realpath", "renameat2", "setrlimit", "signal", "statx"
+            "posix_spawn_file_actions_init", "posix_spawnp", "read", "readlink", "renameat2", "setrlimit", "signal", "statx"
             "syncfs", "syscall", "unlinkat", "waitpid", "write"
         ]
     }

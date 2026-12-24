@@ -141,7 +141,7 @@ pub fn discover(ms: Mounts, fs: Option<u64>, uid: u32, mut out: Vec<Trash>, mut 
 
 priv fn find_at(path: [u8], base: [u8], uid: u32, mut out: Vec<Trash>, mut warnings: Vec<str>) needs { Os } {
     let found = open_topdir(path, base, uid) catch { e => {
-        warnings.push("skipping ${std.text.from_utf8_lossy(path)}: $e")
+        warnings.push("skipping ${escape(path)}: $e")
         return
     } }
     let .Some(t) = move found else { return }
@@ -189,6 +189,17 @@ pub fn Contents.new() -> Contents { Contents { text: std.bytes.Bytes.new(), note
 
 pub fn Contents.view(c: Contents, at: Span) -> [u8] from { c } { at.of(c.text) }
 
+/// Where entry `k` was. Nothing for an orphan.
+pub fn Contents.original(c: Contents, k: u64) -> [u8] from { c } {
+    match c.entries[k].original {
+        .Some(path) => path.of(c.text)
+        .None => c.text.view_range(0, 0)
+    }
+}
+
+/// Where entry `e` is now.
+pub fn Contents.place(c: Contents, ts: [Trash], e: Entry) -> std.bytes.Bytes { join(join(ts[e.trash].path, b"files"), c.view(e.name)) }
+
 /// What the contents are for.
 @derive(Copy)
 pub enum Reading {
@@ -206,7 +217,7 @@ pub fn load_all(ms: Mounts, uid: u32, reading: Reading) -> (Vec<Trash>, Contents
     match (try open_home(path, uid)) {
         .Ok(.Some(home)) => ts.push_linear(move home)
         .Ok(.None) => ()
-        .Err(e) => c.warnings.push("skipping ${std.text.from_utf8_lossy(path)}: $e")
+        .Err(e) => c.warnings.push("skipping ${escape(path)}: $e")
     }
     discover(ms, .None, uid, mut ts, mut c.warnings)
     c.load(ts.view_linear(), reading)
@@ -220,7 +231,7 @@ pub fn Contents.load(mut c: Contents, ts: [Trash], reading: Reading) needs { Os,
 /// Matches the names in `info/` with those in `files/`, both in order.
 priv fn Contents.load_one(mut c: Contents, k: u64, t: Trash, reading: Reading) needs { Os, std.sys.Clock } {
     let (notes, files) = (Names.new(), Names.new())
-    let shown = std.text.from_utf8_lossy(t.path)
+    let shown = escape(t.path)
     if (try notes.read(at(t.info))) is .Err(e) {
         c.warnings.push("$shown: reading info/: $e")
         notes.cut(0, 0)

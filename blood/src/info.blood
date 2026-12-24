@@ -49,37 +49,51 @@ pub fn read_note(text: [u8], scope: Scope, base: [u8], mut out: std.bytes.Bytes)
 
 /// Decodes a `Path=` and adds the absolute path to `out`. Refuses `..`, and anything not below `base` in the trash of a mount.
 priv fn original(field: [u8], scope: Scope, base: [u8], mut out: std.bytes.Bytes) -> Option<Span> {
-    let raw = std.bytes.Bytes.with_capacity(field.len())
+    let start = out.len()
+    let absolute = field.starts_with(b"/") || field.starts_with(b"%2F") || field.starts_with(b"%2f")
+    if !absolute {
+        out.push_bytes(base)
+        out.push_byte('/')
+    }
+    let first = out.len()
     let i: u64 = 0
     while i < field.len() {
-        let (high, low): (u8, u8) = if field[i] == '%' && i + 2 < field.len() { (hex_value(field[i + 1]), hex_value(field[i + 2])) } else { (16, 16) }
+        let mark = std.bytes.find_byte(field, i, field.len(), '%')
+        out.push_bytes(field[i..mark])
+        if mark == field.len() { break }
+        let (high, low): (u8, u8) = if mark + 2 < field.len() { (hex_value(field[mark + 1]), hex_value(field[mark + 2])) } else { (16, 16) }
         let coded = high < 16 && low < 16
-        raw.push_byte(if coded { high * 16 + low } else { field[i] })
-        i += if coded { 3 } else { 1 }
+        out.push_byte(if coded { high * 16 + low } else { '%' })
+        i = mark + (if coded { 3 } else { 1 })
     }
-    if raw.is_empty() || std.bytes.find_byte(raw, 0, raw.len(), 0) < raw.len() { return .None }
-    let start = out.len()
-    if raw.byte(0) != '/' && !base.eq(b"/") { out.push_bytes(base) }
-    let from: u64 = 0
-    while from < raw.len() {
-        let to = std.bytes.find_byte(raw, from, raw.len(), '/')
-        let part = raw.view_range(from, to)
-        from = to + 1
-        if part.is_empty() || part.eq(b".") { continue }
-        if part.eq(b"..") {
-            out.truncate(start)
-            return .None
+    let good = out.len() > first && std.bytes.find_byte(out, first, out.len(), 0) == out.len() && tidy(mut out, start)
+    if good && (scope == .Home || (below(base, out.view_range(start, out.len())) is .Some(rest) && !rest.is_empty())) { return .Some(Span { start, end: out.len() }) }
+    out.truncate(start)
+    .None
+}
+
+/// Drops the slashes and `.` parts that the absolute path from `start` on does not need. Answers whether it is free of `..`, which stays.
+priv fn tidy(mut text: std.bytes.Bytes, start: u64) -> bool {
+    let free = true
+    let (from, to) = (start + 1, start + 1)
+    while from < text.len() {
+        let end = std.bytes.find_byte(text, from, text.len(), '/')
+        let len = end - from
+        if len == 0 || (len == 1 && text.byte(from) == '.') {
+            from = end + 1
+            continue
         }
-        out.push_byte('/')
-        out.push_bytes(part)
+        if len == 2 && text.byte(from) == '.' && text.byte(from + 1) == '.' { free = false }
+        if to > start + 1 {
+            text.set(to, '/')
+            to += 1
+        }
+        if to < from { text.copy_within(to, from, len) }
+        to += len
+        from = end + 1
     }
-    if out.len() == start { out.push_byte('/') }
-    let inside = scope == .Home || (below(base, out.view_range(start, out.len())) is .Some(rest) && !rest.is_empty())
-    if !inside {
-        out.truncate(start)
-        return .None
-    }
-    .Some(Span { start, end: out.len() })
+    text.truncate(to)
+    free
 }
 
 /// The value of a hexadecimal digit, or 16.
@@ -101,20 +115,10 @@ pub fn candidate(name: [u8], k: u64, spare: u64) -> std.bytes.Bytes {
     out
 }
 
-/// `path` without the slashes and `.` parts that it does not need.
+/// The absolute `path` without the slashes and `.` parts that it does not need.
 pub fn clean(path: [u8]) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(path.len() + 1)
-    let from: u64 = 0
-    while from < path.len() {
-        let to = std.bytes.find_byte(path, from, path.len(), '/')
-        let part = path[from..to]
-        if !part.is_empty() && !part.eq(b".") {
-            if from > 0 || !out.is_empty() { out.push_byte('/') }
-            out.push_bytes(part)
-        }
-        from = to + 1
-    }
-    if out.is_empty() { out.push_byte(if path.starts_with(b"/") { '/' } else { '.' }) }
+    let out = copy_of(path)
+    let _ = tidy(mut out, 0)
     out
 }
 

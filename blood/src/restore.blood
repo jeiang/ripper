@@ -25,8 +25,8 @@ pub fn list(c: Context, a: Args) -> bool needs { World } fails { Fault } {
     let (null, plain) = (a.has(.Null), a.has(.Null) || !std.sys.Stdio.is_tty(1))
     let order = all.items_below(a, c.cwd)
     order.sort_unstable_by { x, y =>
-        let (p, q) = (all.entries[x], all.entries[y])
-        if p.date == q.date { compare_paths(all.original(x), all.original(y)) } else { p.date.cmp(q.date) }
+        let by_date = all.entries[x].date.cmp(all.entries[y].date)
+        if by_date == .Equal { compare_paths(all.original(x), all.original(y)) } else { by_date }
     }
     let out = std.bytes.Bytes.with_capacity(order.len() * 64)
     for k in order {
@@ -39,22 +39,11 @@ pub fn list(c: Context, a: Args) -> bool needs { World } fails { Fault } {
     true
 }
 
-/// Where entry `k` was. Nothing for an orphan.
-priv fn Contents.original(c: Contents, k: u64) -> [u8] from { c } {
-    match c.entries[k].original {
-        .Some(path) => path.of(c.text)
-        .None => c.text.view_range(0, 0)
-    }
-}
-
 /// The items, without orphans, that were in `cwd`, or all of them if `a` says so.
 priv fn Contents.items_below(c: Contents, a: Args, cwd: [u8]) -> Vec<u64> {
     let everything = a.has(.All)
     [k for k in 0..c.entries.len() if c.entries[k].original is .Some(_) && (everything || is_below(cwd, c.original(k)))]
 }
-
-/// Where entry `e` is now.
-priv fn Contents.place(c: Contents, ts: [Trash], e: Entry) -> std.bytes.Bytes { join(join(ts[e.trash].path, b"files"), c.view(e.name)) }
 
 /// An operand of `restore` or `purge` as an absolute path. Links are followed as they were when it was trashed: in its directory, which may be
 /// gone by now, but not the last one.

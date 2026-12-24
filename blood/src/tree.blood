@@ -136,7 +136,7 @@ priv fn Walk.enter(mut w: Walk, dir: At, entry: NameAt, i: u64, m: Meta, mnt: u6
     let node = Node { name: entry, is_dir: m.is_dir(), file: m.file, size: m.size, mtime: m.mtime }
     if purpose is .Move { .. } { w.tree.nodes[i] = node }
     if !node.is_dir {
-        if m.links < 2 || linked.insert(m.file) { w.size += m.size }
+        if m.links < 2 || linked.insert(m.file) { w.size = w.size.saturating_add(m.size) }
         return .None
     }
     if m.mnt != mnt {

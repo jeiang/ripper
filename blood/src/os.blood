@@ -22,7 +22,7 @@ pub enum At { Cwd, In(std.os.BorrowedFd) }
 
 pub fn at(fd: view std.os.Fd) -> At from { fd } { .In(fd.borrow()) }
 
-priv fn At.raw(a: At) -> i32 {
+pub fn At.raw(a: At) -> i32 {
     match a {
         .Cwd => std.os.AT_FDCWD
         .In(fd) => fd.raw_fd()
@@ -113,8 +113,9 @@ pub service Os default Os.Live {
     fn cwd() -> std.bytes.Bytes fails { Fault };
     fn uid() -> u32;
     fn pid() -> i32;
-    /// Raises the limit on open files as far as allowed: a deep tree needs one for each level.
-    fn raise_files();
+    /// Makes the process fit for rip: a file that it opens cannot become standard output, a pipe that nobody reads makes
+    /// writing fail and does not end rip half way, and there may be a descriptor open for each level of a deep tree.
+    fn prepare();
     /// Copies a tree with GNU `cp -a`. Both names are looked up through the open directories, so a
     /// path that changes meanwhile does not matter.
     fn copy(from: At, name: [u8], to: At, new: [u8]) fails { Fault };
@@ -136,6 +137,7 @@ pub shareable extern service Kernel {
     fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod";
     fn close(fd: i32) -> i32 = "close";
     fn faccessat(dir: i32, @ptr name: [u8], mode: i32, flags: i32) -> i32 fails { std.os.Errno } = "faccessat";
+    fn fcntl(fd: i32, command: i32) -> i32 = "fcntl";
     fn flock(fd: i32, operation: i32) -> i32 fails { std.os.Errno } = "flock";
     fn getcwd(mut into: [u8]) -> u64 = "getcwd";
     fn getpid() -> i32 = "getpid";
@@ -158,6 +160,7 @@ pub shareable extern service Kernel {
 /// `STATX_BASIC_STATS | STATX_MNT_ID`.
 priv const STATX_WANTED: u32 = 0x17ff
 priv const AT_EMPTY_PATH: i32 = 0x1000
+priv const F_GETFD: i32 = 1
 priv const O_PATH: i32 = 0x200000
 priv const RLIMIT_NOFILE: i32 = 7
 /// `openat2` has the same number on every architecture.
@@ -219,7 +222,7 @@ priv fn flags_of(how: How) -> i32 {
     }
 }
 
-pub layer Os.Live: Os needs { Kernel, Child, std.os.FdAtSys, std.sys.Env, std.Unsafe } {
+pub layer Os.Live: Os needs { Kernel, Child, std.os.FdAtSys, std.os.Libc, std.sys.Env, std.Unsafe } {
     fn stat(dir: At, name: [u8]) -> Meta fails { Fault } { statx(dir.raw(), name, std.os.AT_SYMLINK_NOFOLLOW)? }
     fn follow(path: [u8]) -> Meta fails { Fault } { statx(std.os.AT_FDCWD, path, 0)? }
     fn stat_open(fd: At) -> Meta fails { Fault } { statx(fd.raw(), b"", AT_EMPTY_PATH)? }
@@ -232,11 +235,8 @@ pub layer Os.Live: Os needs { Kernel, Child, std.os.FdAtSys, std.sys.Env, std.Un
     }
     fn close(move fd: std.os.Fd) { let _ = Kernel.close(std.os.into_raw(move fd)) }
     fn read(fd: At, mut into: std.bytes.Bytes, max: u64) -> u64 fails { Fault } {
-        let had = into.len()
-        into.resize(had + max, 0)
-        let got = try Kernel.read(fd.raw(), mut into.slice_mut(had, had + max))
-        into.truncate(had + (if got is .Ok(n) { n.to_u64() } else { 0 }))
-        done(got)?.to_u64()
+        let .In(open) = fd else { fail .Os(std.os.EBADF) }
+        done(try into.read_from_borrowed_fd_upto(open, max))?
     }
     fn write(fd: At, bytes: [u8]) fails { Fault } {
         let sent: u64 = 0
@@ -286,7 +286,9 @@ pub layer Os.Live: Os needs { Kernel, Child, std.os.FdAtSys, std.sys.Env, std.Un
     }
     fn uid() -> u32 { Kernel.getuid() }
     fn pid() -> i32 { Kernel.getpid() }
-    fn raise_files() {
+    fn prepare() {
+        for fd in 0..3i32 { if Kernel.fcntl(fd, F_GETFD) < 0 { let _ = try Kernel.openat(std.os.AT_FDCWD, b"/dev/null\0", std.os.O_RDWR, 0) } }
+        ignore_sigpipe()
         let limits = Limits { soft: 0, hard: 0 }
         if Kernel.getrlimit(RLIMIT_NOFILE, mut limits) == 0 && limits.soft < limits.hard {
             let _ = Kernel.setrlimit(RLIMIT_NOFILE, Limits { soft: limits.hard, hard: limits.hard })
@@ -309,7 +311,8 @@ pub fn resolve(path: [u8]) -> std.bytes.Bytes needs { Os } fails { Fault } {
 pub fn read_file(path: [u8]) -> std.bytes.Bytes needs { Os } fails { Fault } {
     let fd = Os.open(.Cwd, path, .File)?
     defer Os.close(move fd)
-    let out = std.bytes.Bytes.new()
+    // Room for the mountinfo of most systems, which is what this reads.
+    let out = std.bytes.Bytes.with_capacity(32768)
     while Os.read(at(fd), mut out, 16384)? > 0 {}
     out
 }
@@ -334,7 +337,7 @@ pub const KIND_DIR: u8 = 4
 pub const KIND_OTHER: u8 = 8
 
 /// As many bytes of records as one call asks for.
-priv const RECORDS: u64 = 32768
+priv const RECORDS: u64 = 8192
 
 pub fn Names.new() -> Names { Names { text: std.bytes.Bytes.new(), all: [], records: std.bytes.Bytes.new() } }
 

@@ -1,0 +1,201 @@
+/// Everything that rip does, stopped or made to fail at every call that changes something. docs/design.md §0 and §5.
+namespace rip
+
+/// The world of a test, and the handles to change it.
+bundle Stage = { World, Disk, std.sys.Clock.TestControl, std.sys.Env.TestControl, std.sys.Stdio.CaptureControl }
+
+/// A command, and files that must outlive it.
+@derive(Copy, Eq, Show)
+priv enum Scene { Put, PutTaken, PutTree, PutCopy, PutTopdir, Undo, UndoCopy, UndoBeside, Purge, Empty }
+
+priv const SCENES: [Scene; 10] = [.Put, .PutTaken, .PutTree, .PutCopy, .PutTopdir, .Undo, .UndoCopy, .UndoBeside, .Purge, .Empty]
+priv const TRASH: str = "/home/u/.local/share/Trash"
+
+priv fn Scene.command(s: Scene) -> Vec<str> {
+    match s {
+        .Put | .PutTaken => ["a"]
+        .PutTree => ["t"]
+        .PutCopy => ["/mnt/t"]
+        .PutTopdir => ["/mnt/a"]
+        .Undo | .UndoCopy => ["undo"]
+        .UndoBeside => ["restore", "--rename", "a"]
+        .Purge => ["purge", "-y", "$TRASH/files/old"]
+        .Empty => ["empty", "-y", "--older-than", "30d"]
+    }
+}
+
+/// The files that must not get lost: where each was, and what is in it.
+priv fn Scene.precious(s: Scene) -> Vec<(str, str)> {
+    match s {
+        .Put => [("/home/u/w/a", "one")]
+        .PutTaken => [("/home/u/w/a", "one"), ("/home/u/w/b/a", "two")]
+        .PutTree => [("/home/u/w/t/x", "one"), ("/home/u/w/t/s/y", "two")]
+        .PutCopy => [("/mnt/t/x", "one"), ("/mnt/t/s/y", "two")]
+        .PutTopdir => [("/mnt/a", "one")]
+        .Undo => [("/home/u/w/gone/a", "one"), ("/home/u/w/gone/b", "two")]
+        .UndoCopy => [("/mnt/gone/t/x", "one"), ("/mnt/gone/t/s/y", "two")]
+        .UndoBeside => [("/home/u/w/a", "one"), ("/home/u/w/a", "two")]
+        .Purge | .Empty => [("/home/u/w/new", "one")]
+    }
+}
+
+priv fn add_item(name: str, path: str, date: str) needs { Disk } {
+    Disk.add_file("$TRASH/info/$name.trashinfo", "[Trash Info]\nPath=$path\nDeletionDate=$date\n")
+}
+
+priv fn set_stage(s: Scene) needs { Stage } {
+    std.sys.Env.Test.set("HOME", "/home/u")
+    std.sys.Clock.Test.advance(std.time.seconds(1_790_000_000))
+    Disk.add_dir("/home/u/w")
+    Disk.add_dir("/mnt")
+    Disk.add_volume("/mnt", false)
+    Disk.go_to("/home/u/w")
+    if s != .Put { for d in ["files", "info"] { Disk.add_dir("$TRASH/$d") } }
+    match s {
+        .Put => Disk.add_file("/home/u/w/a", "one")
+        .PutTaken => {
+            Disk.add_file("/home/u/w/a", "one")
+            Disk.add_file("$TRASH/files/a", "two")
+            add_item("a", "/home/u/w/b/a", "2026-01-01T00:00:00")
+        }
+        .PutTree => {
+            Disk.add_dir("/home/u/w/t/s")
+            Disk.add_file("/home/u/w/t/x", "one")
+            Disk.add_file("/home/u/w/t/s/y", "two")
+        }
+        .PutCopy => {
+            // This leaves no room for a trash on that volume.
+            Disk.add_file("/mnt/.Trash-1000", "")
+            Disk.add_dir("/mnt/t/s")
+            Disk.add_file("/mnt/t/x", "one")
+            Disk.add_file("/mnt/t/s/y", "two")
+        }
+        .PutTopdir => Disk.add_file("/mnt/a", "one")
+        .Undo => for (name, text) in [("a", "one"), ("b", "two")] {
+            Disk.add_file("$TRASH/files/$name", text)
+            add_item(name, "/home/u/w/gone/$name", "2026-01-01T00:00:00")
+        }
+        .UndoCopy => {
+            Disk.add_dir("$TRASH/files/t/s")
+            Disk.add_file("$TRASH/files/t/x", "one")
+            Disk.add_file("$TRASH/files/t/s/y", "two")
+            add_item("t", "/mnt/gone/t", "2026-01-01T00:00:00")
+        }
+        .UndoBeside => {
+            Disk.add_file("/home/u/w/a", "one")
+            Disk.add_file("$TRASH/files/a", "two")
+            add_item("a", "/home/u/w/a", "2026-01-01T00:00:00")
+        }
+        .Purge | .Empty => {
+            Disk.add_file("$TRASH/files/new", "one")
+            add_item("new", "/home/u/w/new", "2026-09-01T00:00:00")
+            Disk.add_dir("$TRASH/files/old/s")
+            Disk.add_file("$TRASH/files/old/s/x", "junk")
+            add_item("old", "/home/u/w/old", "2026-01-01T00:00:00")
+        }
+    }
+    Disk.sync_all()
+}
+
+priv fn rip(words: Vec<str>) -> u8 needs { World } {
+    let args = [bytes_of(w) for w in words]
+    run(args)
+}
+
+/// Whether the file that was at `path` is still there with `text` in it, or beside it, or in a trash directory from which rip would bring it back.
+priv fn is_safe(path: str, text: str) -> bool needs { World, Disk } fails { Fault } {
+    let all = Disk.list_all("/")
+    if all.contains("$path $text") || all.contains("$path~1 $text") { return true }
+    let (ts, c) = load_all(Mounts.read_own()?, Os.uid(), .Act)?
+    defer close_all(move ts)
+    for k in 0..c.entries.len() {
+        if below(c.original(k), path) is .Some(rest) && all.contains("${escape(glue(c.place(ts.view_linear(), c.entries[k]), rest))} $text") { return true }
+    }
+    false
+}
+
+/// What must hold whenever rip has ended, however it ended.
+priv fn check_order(s: Scene, when: str) needs { Stage, std.r#test.Asserts } fails { Fault } {
+    for (path, text) in s.precious() { std.test.assert_eq("$s $when: $path", is_safe(path, text)?, true) }
+    std.test.assert_eq("$s $when: list", rip(["list", "-a"]), 0)
+    // Whatever it left behind that is not a whole item goes with the next `empty`.
+    std.test.assert_eq("$s $when: empty", rip(["empty", "-y"]), 0)
+    for t in [TRASH, "/mnt/.Trash-1000"] {
+        for line in Disk.list_all(t) { std.test.assert_eq("$s $when: garbage $line", line == "$t/files/" || line == "$t/info/" || line == "$t/.rip-staging/", true) }
+    }
+}
+
+/// Everything on the disk but what is in trash directories, and an empty box that could not be deleted.
+priv fn list_outside() -> Vec<str> needs { Disk } {
+    Disk.list_all("/").filter { line => !line.starts_with(TRASH) && !line.contains("/.Trash-1000") && !line.ends_with("/.rip-restore.77.0/") }
+}
+
+/// How many calls change something in `s`, and what is outside the trash at its end.
+priv fn rehearse(s: Scene) -> (u64, Vec<str>) needs { std.r#test.Asserts } {
+    provide { Os.Memory, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        set_stage(s)
+        let before = Disk.changes()
+        std.test.assert_eq("$s", rip(s.command()), 0)
+        std.test.assert_eq("$s: descriptors", Disk.left_open(), 0)
+        (Disk.changes() - before, list_outside())
+    }
+}
+
+test "a file outlives rip being killed at any call, and the power going with it" {
+    for s in SCENES {
+        let (calls, _) = rehearse(s)
+        for after in 0..calls {
+            for lost in 0..3u64 {
+                provide { Os.Memory, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+                    set_stage(s)
+                    Disk.trouble(after, .Stop)
+                    let _ = rip(s.command())
+                    Disk.restart(lost)
+                    check_order(s, "killed after $after, volume $lost lost")?
+                }
+            }
+        }
+    }
+}
+
+test "a file outlives any call failing, and rip says so" {
+    for s in SCENES {
+        let (calls, done) = rehearse(s)
+        for after in 0..calls {
+            for code in [std.os.EIO, std.os.ENOSPC, std.os.EACCES] {
+                provide { Os.Memory, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+                    set_stage(s)
+                    Disk.trouble(after, .Fail(code))
+                    let status = rip(s.command())
+                    let when = "error $code after $after"
+                    std.test.assert_eq("$s $when: descriptors", Disk.left_open(), 0)
+                    if status == 0 { std.test.assert_eq("$s $when: says it is done", std.text.join(list_outside(), "\n"), std.text.join(done, "\n")) }
+                    else {
+                        std.test.assert_eq("$s $when: says why", std.sys.Stdio.Capture.stderr_text()?.starts_with("rip: "), true)
+                        for line in Disk.list_all("$TRASH/info") {
+                            let file = std.text.replace(std.text.replace(line.split(" ")[0], "/info/", "/files/"), SUFFIX, "")
+                            std.test.assert_eq("$s $when: $line has its file", Disk.has(file), true)
+                        }
+                    }
+                    check_order(s, when)?
+                }
+            }
+        }
+    }
+}
+
+test "what someone else writes while rip copies stays where it is" {
+    provide { Os.Memory, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        set_stage(.PutCopy)
+        Disk.write_meanwhile("/mnt/t/x", "changed")
+        Disk.write_meanwhile("/mnt/t/s/new", "added")
+        assert rip(["/mnt/t"]) == 1
+        let all = Disk.list_all("/")
+        assert all.contains("/mnt/t/x changed")
+        assert all.contains("/mnt/t/s/new added")
+        // What had not changed is only in the trash now.
+        assert !all.contains("/mnt/t/s/y two")
+        assert is_safe("/mnt/t/s/y", "two")?
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("these source entries were kept: ")
+    }
+}

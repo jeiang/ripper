@@ -24,7 +24,6 @@ priv const SIGPIPE: i32 = 13
 priv const SIG_DFL: u64 = 0
 priv const SIG_IGN: u64 = 1
 
-/// Makes writing to a closed pipe fail instead of ending rip half way through its work.
 pub fn ignore_sigpipe() needs { Kernel } { let _ = Kernel.signal(SIGPIPE, SIG_IGN) }
 
 /// Starts `argv`, found on `PATH`, without the environment variables named in `hide`.

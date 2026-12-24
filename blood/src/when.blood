@@ -277,6 +277,8 @@ pub fn before(now: std.time.Timestamp, age: Age) -> std.time.DateTime needs { st
     if date.year < -9999 { fail too_far }
     let there = std.time.DateTime { date, time: here.time }
     if age.seconds == 0 && age.nanos == 0 { return there }
+    // Farther back than any date, and near enough that nothing below overflows.
+    if age.seconds > 1_000_000_000_000 { fail too_far }
     let nanos = there.time.nano.to_i64() - age.nanos
     let seconds = to_seconds(there) - age.seconds - (if nanos < 0 { 1 } else { 0 })
     let local = seconds + offset_at(seconds)

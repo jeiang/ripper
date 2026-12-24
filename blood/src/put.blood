@@ -30,7 +30,7 @@ priv struct Chosen { mnt: u64, dev: u64, trash: u64 }
 
 priv fn open_batch(c: Context) -> Batch needs { World } fails { Fault } {
     let path = home_trash_path()?
-    let shown = std.text.from_utf8_lossy(path)
+    let shown = escape(path)
     let date = local_now()?
     let opened = make_home(path, c.uid) catch { e => fail .Why("$shown: $e") }
     let .Some(home) = move opened else { fail .Why("$shown: could not open the home trash") }
@@ -119,7 +119,7 @@ priv fn trash_below(ts: [Trash], ms: Mounts, own: Mount, path: [u8]) -> Option<u
 }
 
 priv fn is_inside(trash: [u8]) -> Fault {
-    .Why("it is inside the trash at ${std.text.from_utf8_lossy(trash)}; use `rip purge` to delete it")
+    .Why("it is inside the trash at ${escape(trash)}; use `rip purge` to delete it")
 }
 
 priv enum Done { Moved(std.bytes.Bytes), Copied { to: std.bytes.Bytes, size: u64 }, Declined }
@@ -185,7 +185,7 @@ priv fn put_one(c: Context, a: Args, mut b: Batch, mut parent: Option<Parent>, a
     let ts = b.trashes.view_linear()
     for t in ts { if t.is.file == m.file { fail is_inside(t.path) } }
     if p.inside is .Some(k) { fail is_inside(ts[k].path) }
-    if trash_below(ts, c.mounts, own, path) is .Some(k) { fail .Why("it contains the trash directory ${std.text.from_utf8_lossy(ts[k].path)}") }
+    if trash_below(ts, c.mounts, own, path) is .Some(k) { fail .Why("it contains the trash directory ${escape(ts[k].path)}") }
     if a.has(.Each) && !a.has(.Force) && !confirm("trash '${escape(arg)}'?", "-f")? { return .Declined }
 
     let why = match place_for(m.file.dev, own.fs, ts[0].files_are.file.dev, b.home_fs) {
@@ -254,7 +254,7 @@ priv fn find_topdir(point: [u8], own: Mount, m: Meta, uid: u32) -> Found needs {
     if find_admin_trash(at(top), point, uid) is .Some(f) { return move f }
     let name = ".Trash-$uid"
     let path = join(point, name)
-    let dir = open_or_make(at(top), name) catch { e => fail .Why(if is_no_dir(e) { "its .Trash-UID is not a directory" } else { "cannot create ${std.text.from_utf8_lossy(path)}: $e" }) }
+    let dir = open_or_make(at(top), name) catch { e => fail .Why(if is_no_dir(e) { "its .Trash-UID is not a directory" } else { "cannot create ${escape(path)}: $e" }) }
     errdefer Os.close(move dir)
     if Os.stat_open(at(dir))?.uid != uid { fail .Why("its .Trash-UID belongs to another user") }
     Found { dir: move dir, path }
@@ -263,7 +263,7 @@ priv fn find_topdir(point: [u8], own: Mount, m: Meta, uid: u32) -> Found needs {
 /// `.Trash/UID`, if an administrator made a sticky `.Trash` for everyone.
 priv fn find_admin_trash(top: At, point: [u8], uid: u32) -> Option<Found> needs { World } {
     let path = join(point, b".Trash")
-    let shown = std.text.from_utf8_lossy(path)
+    let shown = escape(path)
     let admin = Os.open(top, b".Trash", .Dir) catch { e => {
         if is_no_dir(e) { warn("$shown is not a sticky directory; not using it") }
         return .None
@@ -297,7 +297,7 @@ priv fn open_or_make(dir: At, name: [u8]) -> std.os.Fd needs { Os } fails { Faul
 /// Completes the trash directory `dir`. What was opened decides, not its path: all of it must be on mount `own` and on the subvolume of `m`.
 priv fn open_topdir_parts(move dir: std.os.Fd, move path: std.bytes.Bytes, base: [u8], own: Mount, m: Meta) -> Trash needs { Os } fails { Fault } {
     errdefer Os.close(move dir)
-    let shown = std.text.from_utf8_lossy(path)
+    let shown = escape(path)
     let files = open_or_make(at(dir), b"files") catch { e => fail .Why("$shown/files: $e") }
     errdefer Os.close(move files)
     let info = open_or_make(at(dir), b"info") catch { e => fail .Why("$shown/info: $e") }
@@ -315,14 +315,14 @@ priv fn summary(kept: Vec<Kept>) -> str { std.text.join(["${escape(k.path)}: ${k
 /// name are on disk before anything goes, and only what the copy holds goes.
 priv fn copy_home(c: Context, a: Args, b: Batch, from: At, name: [u8], path: [u8], m: Meta, why: str) -> Done needs { World } fails { Fault } {
     if c.config.fallback == .Refuse {
-        fail .Why("no usable trash on its filesystem ($why); left it untouched (fallback = \"refuse\" in ${std.text.from_utf8_lossy(c.config.path)})")
+        fail .Why("no usable trash on its filesystem ($why); left it untouched (fallback = \"refuse\" in ${escape(c.config.path)})")
     }
     let home = b.trashes[0]
     let w = walk(from, name, .Move { uid: c.uid })?
     if w.problem is .Some(problem) { fail .Why("$problem; not copying it") }
     let shown = escape(path)
     if !a.has(.Force) && w.size > c.config.copy_threshold {
-        let home_shown = std.text.from_utf8_lossy(home.path)
+        let home_shown = escape(home.path)
         let question = "'$shown' (${human(w.size)}) has no usable trash on its filesystem ($why). Copy it into $home_shown and delete the original?"
         if !confirm(question, "-f")? { return .Declined }
     }
