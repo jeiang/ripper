@@ -1,0 +1,282 @@
+/// What rip reads that others wrote: dates, ages, `.trashinfo` files, mountinfo, config files and command lines.
+namespace rip
+
+priv fn time_of(text: str) -> std.time.DateTime fails { Fault } { read_time(text) ?? fail .Why("$text is no date") }
+priv fn mount(ms: Mounts, id: u64) -> Mount fails { Fault } { ms.by_id(id) ?? fail .Why("no mount $id") }
+
+test "a date is read as other programs write it" {
+    let read: [(str, str); 21] = [
+        ("2026-09-21T10:30:05", "2026-09-21 10:30:05"), ("20260921T10:30:05", "2026-09-21 10:30:05"), ("2026-09-21 10:30:05", "2026-09-21 10:30:05")
+        ("2026-09-21t10:30:05", "2026-09-21 10:30:05"), ("2026-09-21", "2026-09-21 00:00:00"), ("20260921", "2026-09-21 00:00:00")
+        ("2026-09-21T10", "2026-09-21 10:00:00"), ("2026-09-21T10:30", "2026-09-21 10:30:00"), ("20260921T103005", "2026-09-21 10:30:05")
+        ("2026-09-21T103005", "2026-09-21 10:30:05"), ("2026-09-21T10:30:05.123456789", "2026-09-21 10:30:05"), ("2026-09-21T10:30:05,25", "2026-09-21 10:30:05")
+        ("2026-09-21T10:30:60", "2026-09-21 10:30:59"), ("2026-09-21T10:30:05+02:00", "2026-09-21 10:30:05"), ("2026-09-21T10:30:05-0400", "2026-09-21 10:30:05")
+        ("2026-09-21T10:30:05-04:00[America/Toronto]", "2026-09-21 10:30:05"), ("  2026-09-21T10:30:05  ", "2026-09-21 10:30:05"), ("20260921T10:30:5", "2026-09-21 10:30:05")
+        ("20260921T1:30:05", "2026-09-21 01:30:05"), ("2028-02-29", "2028-02-29 00:00:00"), ("0000-01-01T00:00:00", "0000-01-01 00:00:00")
+    ]
+    for (text, want) in read { std.test.assert_eq(text, if read_time(text) is .Some(t) { show_time(t) } else { "nothing" }, want) }
+    let refused: [str; 21] = [
+        "", "2026-09-21T", "2026-09-21T10:30:", "2026-09-21T10:30:05.", "2026-09-21T10:30:05.1234567891", "2026-09-21T10:30:61", "2026-09-21T24:00:00"
+        "2026-09-21T10:60:00", "2026-09-21T10:30:05Z", "2026-02-30T00:00:00", "2026-13-01T00:00:00", "2026-00-01T00:00:00", "2026-09-00", "2026-9-21T10:30:05"
+        "2026-09-21T1:30:05", "2026-09-21T10:3005", "2026-0921T10:30:05", "202609-21T10:30:05", "2026-09-21  10:30:05", "2026-09-21T10:30:05 extra", "2027-02-29"
+    ]
+    for text in refused { std.test.assert_eq(text, read_time(text) is .None, true) }
+}
+
+test "an age is read as a person says it" {
+    let read: [(str, Age); 24] = [
+        ("30d", Age { days: 30 }), ("30 days", Age { days: 30 }), ("2w", Age { days: 14 }), ("1 month", Age { months: 1 }), ("1 yrs 2 mos", Age { months: 14 })
+        ("5h", Age { seconds: 18_000 }), ("90 mins", Age { seconds: 5400 }), ("10secs", Age { seconds: 10 }), ("5 millis", Age { nanos: 5_000_000 })
+        ("5\u{b5}s", Age { nanos: 5000 }), ("5ns", Age { nanos: 5 }), ("1d12h", Age { days: 1, seconds: 43_200 }), ("1 day, 12 hours", Age { days: 1, seconds: 43_200 })
+        ("1.5h", Age { seconds: 5400 }), ("1,5s", Age { seconds: 1, nanos: 500_000_000 }), ("1d 02:30:00", Age { days: 1, seconds: 9000 }), ("+30d", Age { days: 30 })
+        ("P1Y2M3W4DT5H6M7S", Age { months: 14, days: 25, seconds: 18_367 }), ("PT0,5S", Age { nanos: 500_000_000 }), ("p1w", Age { days: 7 }), ("30d  ", Age { days: 30 })
+        ("0d", Age {}), ("-0d", Age {}), ("01:99:00", Age { seconds: 9540 })
+    ]
+    for (text, want) in read { std.test.assert_eq(text, (read_age(text) ?? Age { days: -1 }) == want, true) }
+    let refused: [str; 37] = [
+        "", "5 \u{3bc}s", "1d,12h", "12h1d", "1d1d", "1.5d", "1.5h30m", "02:30", "1 day ago", "-30d", "- 30d", "PT1.5H30M", "P1.5D", "-P1D", "P", "PT", "P1DT", "30", "  30d"
+        "30D", "1 fortnight", "30 d ays", "0", "99999999999999999999d", "20000y", "1d,", "1d ,12h", "7304485d", "1mo1y", "1.h", ".5h", "1m2", "1h 30", "-01:02:03", "01:02:03 ago", "1s.5"
+        "9223372036854775807h"
+    ]
+    for text in refused { std.test.assert_eq(text, (try read_age(text)) is .Err(_), true) }
+}
+
+/// New York in 2026: the clocks go forward on March 8 and back on November 1, at 2 in the morning.
+layer NewYork: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { if t.ns >= 1_772_953_200_000_000_000 && t.ns < 1_793_512_800_000_000_000 { -14_400 } else { -18_000 } }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+test "months and days go back on the calendar, and hours in elapsed time" {
+    provide { NewYork } {
+        // 2026-03-09 12:00:00 there, a day after the clocks went forward.
+        let now = std.time.Timestamp { ns: 1_773_072_000_000_000_000 }
+        let cases: [(str, str); 7] = [
+            ("0d", "2026-03-09 12:00:00"), ("1d", "2026-03-08 12:00:00"), ("2d", "2026-03-07 12:00:00"), ("48h", "2026-03-07 11:00:00")
+            ("1 month", "2026-02-09 12:00:00"), ("1d 10h", "2026-03-08 01:00:00"), ("1y 1mo 9d 12h 1s", "2025-01-30 23:59:59")
+        ]
+        for (age, want) in cases { std.test.assert_eq(age, show_time(before(now, read_age(age)?)?), want) }
+        // The last day of a shorter month.
+        assert show_time(before(std.time.Timestamp { ns: 1_774_972_800_000_000_000 }, read_age("1 month")?)?) == "2026-02-28 12:00:00"
+        // Half past one came twice on November 1; the first is meant.
+        assert show_time(before(std.time.Timestamp { ns: 1_793_601_000_000_000_000 }, read_age("1d 1h")?)?) == "2026-11-01 00:30:00"
+        assert (try before(now, read_age("19998y")?)) is .Err(_)
+        assert (try before(now, read_age("9000000000000000000s")?)) is .Err(_)
+    }
+}
+
+test "a note leads back to its path, whatever bytes are in that" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _ in 0..300u64 {
+        let path = bytes_of("/mnt/v")
+        for _ in 0..t.pick(4) + 1 {
+            path.push_byte('/')
+            for _ in 0..t.pick(12) + 1 {
+                let c = t.pick(256).to_u8()
+                path.push_byte(if c == 0 || c == '/' || c == '.' { 'x' } else { c })
+            }
+        }
+        for scope in [Scope.Home, Scope.Topdir] {
+            let note = write_note(scope, b"/mnt/v", path, time_of("2026-09-21T10:30:05")?)
+            let out = std.bytes.Bytes.new()
+            let .Some((at, date)) = read_note(note, scope, b"/mnt/v", mut out) else { fail Fault.Why(escape(note)) }
+            assert at.of(out).eq(path)
+            assert show_time(date) == "2026-09-21 10:30:05"
+        }
+    }
+}
+
+priv fn original_of(field: str, scope: Scope) -> str {
+    let out = std.bytes.Bytes.new()
+    if read_note("[Trash Info]\nPath=$field\nDeletionDate=2026-09-21T10:30:05\n", scope, b"/mnt/v", mut out) is .Some((at, _)) { escape(at.of(out)) } else { "nothing" }
+}
+
+test "a note on a volume can only name what is below its mount point" {
+    for field in ["../etc/passwd", "a/../../b", "%2e%2e/x", "/etc/passwd", "/mnt/vx/a", "/mnt/v", ".", "./", "", "a%00b"] { std.test.assert_eq(field, original_of(field, .Topdir), "nothing") }
+    let read: [(str, str); 6] = [("a/b", "/mnt/v/a/b"), ("./a//b/", "/mnt/v/a/b"), ("/mnt/v/a", "/mnt/v/a"), ("%2Fmnt%2Fv%2Fa", "/mnt/v/a"), ("a%20b%", "/mnt/v/a b%"), ("a%zz", "/mnt/v/a%zz")]
+    for (field, want) in read { std.test.assert_eq(field, original_of(field, .Topdir), want) }
+    assert original_of("/etc/x", .Home) == "/etc/x"
+    assert original_of("rel", .Home) == "/mnt/v/rel"
+    assert original_of("/a/../b", .Home) == "nothing"
+}
+
+test "a note counts only up to its next group, and with its header first" {
+    let good = "[Trash Info]\nPath=/a\nDeletionDate=2026-09-21T10:30:05\n"
+    let out = std.bytes.Bytes.new()
+    assert read_note(good, .Home, b"/", mut out) is .Some(_)
+    assert read_note("[Trash Info]\r\nFoo=1\r\nDeletionDate=2026-09-21\r\nPath=/a\r\nPath=/b", .Home, b"/", mut out) is .Some((at, _)) && at.of(out).eq(b"/a")
+    for bad in ["", "\n$good", "x$good", "[Trash Info]\nPath=/a\n", "[Trash Info]\n[X]\nPath=/a\nDeletionDate=2026-09-21\n", "[Trash Info]\nPath=/a\nDeletionDate=x\n"] {
+        std.test.assert_eq(bad, read_note(bad, .Home, b"/", mut out) is .None, true)
+    }
+}
+
+test "a name for the trash fits with its suffix, and is not cut inside a character" {
+    let long = std.text.repeat("\u{e9}", 130)
+    assert candidate(b"a.txt", 0, 10).view_of().eq(b"a.txt")
+    assert candidate(b"a.txt", 12, 10).view_of().eq(b"a.txt~12")
+    let cut = candidate(long, 7, 10)
+    assert cut.len() == 244 && std.bytes.is_valid_utf8(cut) && cut.view_of().ends_with(b"~7")
+    // Bytes that are no characters are cut where the room ends.
+    assert candidate(std.bytes.Bytes.zeroed(255), 0, 10).len() == 245
+}
+
+/// A home that is kept on another subvolume, and shown at several places.
+priv const MOUNTS: str = """
+    30 1 0:27 /rootfs / rw,noatime shared:1 - btrfs /dev/nvme0n1p2 rw,subvol=/rootfs
+    31 30 0:27 /persist /persist rw,noatime shared:2 master:1 - btrfs /dev/nvme0n1p2 rw,subvol=/persist
+    32 30 0:27 / /mnt/root ro,noatime - btrfs /dev/nvme0n1p2 rw
+    not a line
+    33 30 0:27 /persist/home/u/Downloads /home/u/Downloads rw - btrfs /dev/nvme0n1p2 rw
+    34 30 0:27 /persist/home/u/Trash /home/u/.local/share/Trash rw - btrfs /dev/nvme0n1p2 rw
+    35 30 8:1 / /mnt/a\\040b\\134 rw - ext4 /dev/sda1 rw
+    36 30 0:5 / /proc rw - proc proc rw
+    37 31 8:2 / /persist/home/u/Downloads/inner rw - ext4 /dev/sdb1 rw
+    """
+
+test "a path is found through every mount that shows it" {
+    let ms = Mounts.parse(bytes_of(MOUNTS))
+    assert ms.all.len() == 8
+    let (home, down, trash, persist, all) = (mount(ms, 30)?, mount(ms, 33)?, mount(ms, 34)?, mount(ms, 31)?, mount(ms, 32)?)
+    assert ms.path(mount(ms, 35)?.point).eq(b"/mnt/a b\\")
+    assert !mount(ms, 36)?.holds_files && all.ro && !persist.ro
+    assert ms.through(down, persist, b"/home/u/Downloads/x") is .Some(p) && p.view_of().eq(b"/persist/home/u/Downloads/x")
+    assert ms.through(trash, persist, b"/home/u/.local/share/Trash/files") is .Some(p) && p.view_of().eq(b"/persist/home/u/Trash/files")
+    assert ms.through(down, all, b"/home/u/Downloads") is .Some(p) && p.view_of().eq(b"/mnt/root/persist/home/u/Downloads")
+    assert ms.through(down, home, b"/home/u/Downloads/x") is .None
+}
+
+test "what is mounted, or holds a mount, does not move" {
+    let ms = Mounts.parse(bytes_of(MOUNTS))
+    let (home, down, persist) = (mount(ms, 30)?, mount(ms, 33)?, mount(ms, 31)?)
+    assert ms.conflict(down, b"/home/u/Downloads", false) == .Some("is a mount point")
+    assert ms.conflict(down, b"/home/u/Downloads/x", true) == .Some("is a mount point")
+    assert ms.conflict(down, b"/home/u/Downloads/x", false) is .None
+    assert ms.conflict(home, b"/home/u", false) == .Some("contains the mount point /home/u/Downloads")
+    assert ms.conflict(persist, b"/persist/home/u/Downloads", false) == .Some("is mounted at /home/u/Downloads")
+    // Another mount shows the directory that something is mounted in.
+    assert ms.conflict(down, b"/home/u/Downloads/inner", false) == .Some("contains the mount point /persist/home/u/Downloads/inner")
+    assert ms.conflict(home, b"/home/user", false) is .None
+}
+
+test "a config file sets two things, and anything else in it is refused" {
+    let c = read_config(b"/c", "# x\n\n  fallback = \"refuse\" # y\r\n\"copy_threshold\" = '2G'\n")?
+    assert c.fallback == .Refuse && c.copy_threshold == 2_147_483_648
+    assert read_config(b"/c", "")?.copy_threshold == 524_288_000
+    let refused: [str; 15] = [
+        "fallback", "fallback =", "fallback = copy", "fallback = \"no\"", "fallback = \"copy\" x", "fallback = \"copy", "fallback = \"c\\u006fpy\"", "fallback = \"\"\"copy\"\"\"", "[fallback]"
+        "copy_threshold = 5", "copy_threshold = \"5KB\"", "other = \"copy\"", "a.b = \"copy\"", "= \"copy\"", "fallback = \"copy\"\nfallback = \"copy\""
+    ]
+    for text in refused { std.test.assert_eq(text, (try read_config(b"/c", text)) is .Err(_), true) }
+}
+
+/// What a command line comes to: the command, then the options and operands, or how it is refused.
+priv fn gist(line: str) -> str {
+    let words = [bytes_of(w) for w in line.split(" ") if !w.is_empty()]
+    let a = read_args(words) catch {
+        Stop.Print(_) => return "prints"
+        Stop.Refuse(why) => return why.split("\n")[0].clone()
+    }
+    let out = "${a.command}"
+    for f in a.flags { out.push(" $f") }
+    for o in a.operands { out.push(" ${escape(o)}") }
+    out
+}
+
+test "a word is a subcommand only if nothing for files comes before it" {
+    let cases: [(str, str); 27] = [
+        ("foo empty", "Command.Put foo empty"), ("foo -f empty", "Command.Put Flag.Force foo empty"), ("foo --config c empty", "Command.Put Flag.Config foo empty")
+        ("foo --config c empty -y", "error: unexpected argument '-y' found"), ("empty", "Command.Empty"), ("--config c empty", "Command.Empty Flag.Config")
+        ("--config=c list", "Command.List Flag.Config"), ("empty --config c", "Command.Empty Flag.Config"), ("-- empty", "Command.Put empty"), ("-f -- -f", "Command.Put Flag.Force -f")
+        ("-- -- x", "Command.Put -- x"), ("-rf empty", "error: rm-style flags cannot come before the subcommand 'empty'"), ("-v list", "error: rm-style flags cannot come before the subcommand 'list'")
+        ("--config c -v empty", "error: rm-style flags cannot come before the subcommand 'empty'"), ("--force=1 empty", "error: rm-style flags cannot come before the subcommand 'empty'")
+        ("help", "Command.Put help"), ("-", "Command.Put -"), ("--completions fish foo", "error: the argument '--completions <SHELL>' cannot be used with one or more of the other specified arguments")
+        ("--config empty -y", "error: unexpected argument '-y' found"), ("empty --older-than -y", "error: a value is required for '--older-than <DUR>' but none was supplied")
+        ("empty --older-than -30d", "error: unexpected argument '-3' found"), ("empty x", "error: unexpected argument 'x' found"), ("restore -a x", "error: the argument '--all' cannot be used with '[PATH]...'")
+        ("restore x -a", "error: the argument '[PATH]...' cannot be used with '--all'"), ("list -aa", "error: the argument '--all' cannot be used multiple times"), ("list -xh", "error: unexpected argument '-x' found")
+        ("list -hx", "prints")
+    ]
+    for (line, want) in cases { std.test.assert_eq(line, gist(line), want) }
+}
+
+test "empty keeps the newest that fit, and never splits what one command trashed" {
+    // A letter for each day, back from the newest; an orphan in lower case. All are 10 bytes.
+    let make = "AABbCCCD"
+    let cs: Vec<Candidate> = []
+    for k in 0..make.len() {
+        let c = make.byte(k)
+        let day = if c >= 'a' { c - 'a' } else { c - 'A' }
+        cs.push(Candidate { entry: k, date: time_of("2026-09-${20 - day}")?, is_item: c < 'a' })
+    }
+    let day: Option<std.time.DateTime> = .Some(time_of("2026-09-18")?)
+    let cases: [(Option<std.time.DateTime>, Option<u64>, u64, Option<u64>); 9] = [
+        (.None, .None, 0, .None), (day, .None, 7, .None), (.None, .Some(80), 8, .Some(0)), (.None, .Some(79), 7, .Some(10)), (.None, .Some(69), 4, .None)
+        (.None, .Some(30), 3, .None), (.None, .Some(20), 2, .None), (day, .Some(69), 4, .None), (day, .Some(1000), 7, .Some(10))
+    ]
+    for (cutoff, most, from, size) in cases {
+        let got = choose_doomed(cs, cutoff, most) { _ => 10 }?
+        std.test.assert_eq("${cutoff is .Some(_)} ${most ?? 0}", got.0, from)
+        std.test.assert_eq("${cutoff is .Some(_)} ${most ?? 0}: size", got.1 ?? 999, size ?? 999)
+    }
+    assert (try choose_doomed(cs, .None, .Some(19)) { _ => 10 }) is .Err(_)
+}
+
+test "a name cannot act on the terminal that shows it" {
+    assert escape(b"a\x1b[31m\n\t\x7f\\\xff\x00") == "a\\x1b[31m\\n\\t\\x7f\\\\\\xff\\x00"
+    // C1, as UTF-8, and what looks like it.
+    assert escape("\u{9b}31m \u{a0}\u{e9}") == "\\x9b31m \u{a0}\u{e9}"
+}
+
+test "sizes are binary" {
+    let read: [(str, u64); 7] = [("5", 5), ("5B", 5), ("4KiB", 4096), ("500M", 524_288_000), (" 2g ", 2_147_483_648), ("1T", 1_099_511_627_776), ("0K", 0)]
+    for (text, want) in read { std.test.assert_eq(text, parse_size(text)?, want) }
+    for text in ["", "K", "-5", "5KB", "5mb", "5 M", "5Q", "1.5G", "99999999999999999999", "99999999999T"] { std.test.assert_eq(text, (try parse_size(text)) is .Err(_), true) }
+    let shown: [(u64, str); 7] = [(0, "0 B"), (1023, "1023 B"), (1024, "1.0 KiB"), (1280, "1.2 KiB"), (1792, "1.8 KiB"), (1_048_575, "1024.0 KiB"), (std.u64.MAX, "16384.0 PiB")]
+    for (n, want) in shown { std.test.assert_eq(want, human(n), want) }
+}
+
+test "nothing that rip reads can stop it" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let samples: [str; 10] = [
+        "[Trash Info]\nPath=../a%2e%2e/%2F\nDeletionDate=2026-09-21T10:30:05.123456789+02:00[X]\n", "20260921T1:3:5", "P1Y2M3W4DT5H6M7,5S", "1y 2mo 3w, 4d 05:06:07.8"
+        "9223372036854775807h", "99999999999999999999T", "30 1 0:27 /a\\040 /b\\1 rw shared:1 - btrfs x rw\n31 30 0:27 / / ro - proc", "fallback = \"copy\"\ncopy_threshold='1T' # x"
+        "--config=x -f --older-than", "\u{9b}\u{e9}\\"
+    ]
+    provide { std.sys.Clock.Fixed } {
+        for _ in 0..500u64 {
+            let text = bytes_of(samples[t.pick(10)])
+            for _ in 0..t.pick(5) {
+                let at = t.pick(text.len() + 1)
+                let c = if t.bool() { samples[t.pick(10)].byte(t.pick(5)) } else { t.pick(256).to_u8() }
+                if at == text.len() { text.push_byte(c) } else if t.bool() { text.set(at, c) } else {
+                    let end = at + t.pick(text.len() - at + 1)
+                    text.copy_within(at, end, text.len() - end)
+                    text.truncate(text.len() - (end - at))
+                }
+            }
+            let out = std.bytes.Bytes.new()
+            for scope in [Scope.Home, Scope.Topdir] { if read_note(text, scope, b"/mnt/v", mut out) is .Some((at, date)) { assert at.of(out).starts_with(b"/") && show_time(date).len() == 19 } }
+            if read_time(text) is .Some(date) { assert read_time(show_time(date)) is .Some(_) }
+            if (try read_age(text)) is .Ok(age) { let _ = try before(std.time.Timestamp { ns: 1_790_000_000_000_000_000 }, age) }
+            let _ = try parse_size(text)
+            let ms = Mounts.parse(text.clone())
+            for m in ms.all { assert ms.path(m.point).len() > 0 && ms.conflict(m, ms.path(m.point), false) is .Some(_) }
+            let _ = try read_config(b"/c", text)
+            let words = split_bytes(text, ' ')
+            let _ = try read_args(words)
+            assert std.text.from_utf8_lossy(clean(glue(b"/", text))).len() > 0
+        }
+    }
+}
+
+priv fn split_bytes(text: [u8], at: u8) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    let from: u64 = 0
+    while from <= text.len() {
+        let to = std.bytes.find_byte(text, from, text.len(), at)
+        out.push(copy_of(text[from..to]))
+        from = to + 1
+    }
+    out
+}

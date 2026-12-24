@@ -81,7 +81,7 @@ priv fn number(text: std.bytes.Bytes, mut i: u64, end: u64, after: u8) -> Option
 
 /// The field at `i`, up to a space or the end of the line.
 priv fn field(text: std.bytes.Bytes, mut i: u64, end: u64) -> Option<Span> {
-    if i >= end { return .None }
+    if i >= end || text.byte(i) == ' ' { return .None }
     let start = i
     let stop = std.bytes.find_byte(text, i, end, ' ')
     i = stop + 1

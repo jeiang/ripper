@@ -1,11 +1,11 @@
 /// The command line.
 namespace rip
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Show)
 pub enum Command { Put, Undo, List, Restore, Empty, Purge }
 
 /// An option, whatever it was spelled as.
-@derive(Copy, Eq)
+@derive(Copy, Eq, Show)
 pub enum Flag { Recursive, Dir, Force, Each, Once, Verbose, Config, Completions, Help, Version, Yes, All, Null, Rename, OlderThan, MaxSize }
 
 @derive(Copy)
