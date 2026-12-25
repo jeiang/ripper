@@ -62,11 +62,12 @@ jobs:
 
       # garret admits a GitHub OIDC push only when the token's repository_id,
       # event_name, job_workflow_ref and ref all match the github-actions
-      # issuer in cornn-flaek modules/garret/default.nix. It must list this
+      # issuer in cornn-flaek modules/services/garret/default.nix. It must list this
       # repo and "jeiang/ripper/.github/workflows/release.yml@refs/tags/v*",
-      # or the push below is rejected server-side. The script installs the
-      # pinned garret client itself.
+      # or the push below is rejected server-side. The script pins the
+      # garret client.
       - name: Push the closures to garret
+        timeout-minutes: 30
         run: .ci/garret-push.sh ./result ./result-static
 
   release:
