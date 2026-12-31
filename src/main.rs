@@ -972,4 +972,59 @@ mod tests {
     fn cwd_fallback_defaults_to_root_without_pwd() {
         assert_eq!(cwd_fallback(None), PathBuf::from("/"));
     }
+    #[test]
+    fn completions_name_every_subcommand_and_visible_long_flag() {
+        let cmd = Cli::command();
+        let fish = include_str!("../completions/rip.fish");
+        let bash = include_str!("../completions/rip.bash");
+        let zsh = include_str!("../completions/_rip");
+        for sub in cmd.get_subcommands() {
+            let name = sub.get_name();
+            assert!(
+                bash.contains(name),
+                "bash completions miss subcommand {name}"
+            );
+            assert!(zsh.contains(name), "zsh completions miss subcommand {name}");
+            assert!(
+                fish.contains(&format!("-a {name}")),
+                "fish completions miss subcommand {name}"
+            );
+            for arg in sub.get_arguments() {
+                let Some(long) = arg.get_long() else { continue };
+                if arg.is_hide_set() {
+                    continue;
+                }
+                assert!(
+                    bash.contains(&format!("--{long}")),
+                    "bash completions miss --{long}"
+                );
+                assert!(
+                    zsh.contains(&format!("--{long}")),
+                    "zsh completions miss --{long}"
+                );
+                assert!(
+                    fish.contains(&format!("-l {long}")),
+                    "fish completions miss --{long}"
+                );
+            }
+        }
+        for arg in cmd.get_arguments() {
+            let Some(long) = arg.get_long() else { continue };
+            if arg.is_hide_set() {
+                continue;
+            }
+            assert!(
+                bash.contains(&format!("--{long}")),
+                "bash completions miss --{long}"
+            );
+            assert!(
+                zsh.contains(&format!("--{long}")),
+                "zsh completions miss --{long}"
+            );
+            assert!(
+                fish.contains(&format!("-l {long}")),
+                "fish completions miss --{long}"
+            );
+        }
+    }
 }
